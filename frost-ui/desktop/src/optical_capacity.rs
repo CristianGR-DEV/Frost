@@ -29,11 +29,16 @@ fn parse_key(value: &str) -> Result<DeviceKey> {
     })
 }
 
-fn select(keys: impl IntoIterator<Item = DeviceKey>, pin: Option<DeviceKey>) -> Result<DeviceKey> {
+// Carry the capability with its identity. Another adapter's extension
+// must never determine the allocation policy of the selected GPU.
+fn select(
+    keys: impl IntoIterator<Item = (DeviceKey, bool)>,
+    pin: Option<DeviceKey>,
+) -> Result<(DeviceKey, bool)> {
     let mut matching = keys
         .into_iter()
-        .filter(|k| pin.is_none_or(|wanted| wanted == *k));
-    let key = matching
+        .filter(|(k, _)| pin.is_none_or(|wanted| wanted == *k));
+    let (key, deferred) = matching
         .next()
         .ok_or("GPU o controlador solicitado no disponible")?;
     if matching.next().is_some() {
@@ -44,7 +49,7 @@ fn select(keys: impl IntoIterator<Item = DeviceKey>, pin: Option<DeviceKey>) -> 
     if key.device_uuid == [0; 16] || key.driver_uuid == [0; 16] {
         return Err("La GPU no proporciona una identidad Vulkan estable".into());
     }
-    Ok(key)
+    Ok((key, deferred))
 }
 
 pub(crate) fn open(render: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
@@ -60,13 +65,20 @@ pub(crate) fn open(render: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
         )
         .into());
     }
-    let key = select(list.iter().map(|a| a.key), pin)?;
-    gpu::run_on(key, None, |device| {
+    let (key, deferred) = select(list.iter().map(|a| (a.key, a.memory_budget_supported)), pin)?;
+    let start = |device: &mut Gpu| -> Result<()> {
         if device.adapter().key != key {
             return Err("Cambió la identidad de la GPU".into());
         }
         render(device)
-    })
+    };
+    // Both overlay loops call prepare before using a new surface, including
+    // the first small frame. Do not retry an allocation or callback failure.
+    if deferred {
+        gpu::run_on_deferred(key, None, start)
+    } else {
+        gpu::run_on(key, None, start)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,19 +173,19 @@ mod tests {
     fn exact_key_only() {
         let a = key(1);
         let b = key(2);
-        assert_eq!(select([b, a], Some(a)).unwrap(), a);
-        assert_eq!(select([a], None).unwrap(), a);
-        assert!(select([b, a], None).is_err());
-        assert!(select([a, a], Some(a)).is_err());
-        assert!(select([key(0)], None).is_err());
-        assert!(select(
-            [DeviceKey {
-                driver_uuid: [9; 16],
-                ..a
-            }],
-            Some(a)
-        )
-        .is_err());
+        let devices = [(b, true), (a, false)];
+        assert_eq!(select(devices, Some(a)).unwrap(), (a, false));
+        assert_eq!(select(devices, Some(b)).unwrap(), (b, true));
+        assert_eq!(select([(a, false)], None).unwrap(), (a, false));
+        assert_eq!(select([(b, true)], None).unwrap(), (b, true));
+        assert!(select(devices, None).is_err());
+        assert!(select([(a, false), (a, true)], Some(a)).is_err());
+        assert!(select([(key(0), true)], None).is_err());
+        let changed = DeviceKey {
+            driver_uuid: [9; 16],
+            ..a
+        };
+        assert!(select([(changed, true)], Some(a)).is_err());
         assert_eq!(
             parse_key(&format!("{}:{}", "01".repeat(16), "08".repeat(16))).unwrap(),
             a
@@ -254,6 +266,34 @@ mod tests {
             Err(Rejection::MemoryBudget)
         );
     }
+    #[test]
+    fn first_surface_and_slot_growth_respect_budget_and_fences() {
+        use capacity::{plan_reservation, ReservationPlan};
+        let limits = Limits {
+            storage_range: 32 << 20,
+            max_allocation: 32 << 20,
+            max_dispatch: [65535; 3],
+            coherent_heap_size: 64 << 20,
+            coherent_budget_remaining: Some(10 << 20),
+        };
+        let plan = |slots, mapped, pending| {
+            plan_reservation((1280, 720), slots, Grid::Native8, limits, mapped, pending)
+        };
+        let ReservationPlan::Grow(first) = plan(1, 0, false).unwrap() else {
+            panic!("a deferred device starts without mapped frames");
+        };
+        let bytes = first.buffer_bytes;
+        assert_eq!(bytes, 9_216_256);
+        assert_eq!(plan(1, bytes, true), Err(Rejection::InFlight));
+        assert_eq!(plan(3, bytes, true), Err(Rejection::InFlight));
+        assert_eq!(plan(1, bytes, false), Ok(ReservationPlan::Reuse(first)));
+        assert_eq!(plan(3, bytes, false), Err(Rejection::MemoryBudget));
+        assert_eq!(
+            plan_reservation((2560, 1440), 3, Grid::Native8, limits, 0, false),
+            Err(Rejection::StorageRange)
+        );
+    }
+
     #[test]
     fn reacquiring_a_surface_reuses_storage() {
         use capacity::{plan_reservation, ReservationPlan};

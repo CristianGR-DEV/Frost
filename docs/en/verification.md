@@ -1,6 +1,6 @@
 # Verification and distribution
 
-[Home](../../README.md) · [Español](../es/verification.md)
+[Home](../../README.md) · [Español](../es/verification.md) · [Compatibility and measurements](benchmark.md)
 
 ## Linux CI
 
@@ -10,7 +10,9 @@ The [workflow](../../.github/workflows/linux.yml) targets pushes and pull reques
 2. Fetch the root, vulkan-demo, vulkan-scale, vulkan-interop and desktop graphs with `cargo fetch --locked`. Run `cargo build --release --frozen` and `cargo test --release --frozen` in each directory, adding `--workspace` at the root. Frozen mode locks resolution and disables Cargo network access.
 3. The build scripts invoke glslc and spirv-val. Before desktop builds, CI checks all eight demo outputs for Vulkan 1.1 and four scaling outputs for Vulkan 1.2 with spirv-val. Validation checks the modules without running them on hardware.
 
-The first hosted run must confirm package installation, linking and test results. Only default features and non-ignored tests run. A passing job provides no frame-rate or device compatibility guarantee.
+On Ubuntu 24.04, also install `gstreamer1.0-plugins-base` for `videotestsrc`, `videoconvertscale` and `appsink`. The `libgstreamer1.0-0` package supplies `identity` and `capsfilter`. CI checks each element with `gst-inspect-1.0` from `gstreamer1.0-tools` before building. If one is missing, check the runtime packages. Development libraries alone do not guarantee that the [desktop test](../../frost-ui/desktop/src/stream.rs) can generate synthetic video.
+
+The `stream::tests::converts_and_letterboxes_real_video` test remains enabled. Only default features and non-ignored tests run. A passing job provides no frame-rate or device compatibility guarantee.
 
 ### Pending GPU and display checks
 

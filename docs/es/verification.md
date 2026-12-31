@@ -1,6 +1,6 @@
 # Verificación y distribución
 
-[Inicio](../../README.es.md) · [English](../en/verification.md)
+[Inicio](../../README.es.md) · [English](../en/verification.md) · [Compatibilidad y mediciones](benchmark.md)
 
 ## CI en Linux
 
@@ -10,7 +10,9 @@ El [flujo](../../.github/workflows/linux.yml) se activa para envíos y solicitud
 2. Descarga las dependencias de la raíz, vulkan-demo, vulkan-scale, vulkan-interop y escritorio con `cargo fetch --locked`. Ejecuta `cargo build --release --frozen` y `cargo test --release --frozen` en cada directorio, añadiendo `--workspace` en la raíz. El modo congelado fija la resolución e impide el acceso de Cargo a la red.
 3. Los scripts de compilación invocan glslc y spirv-val. Antes de compilar el escritorio, la CI comprueba con spirv-val las ocho salidas de la demo para Vulkan 1.1 y las cuatro de escalado para Vulkan 1.2. Se validan los módulos sin ejecutarlos en hardware.
 
-La primera ejecución alojada debe confirmar instalación de paquetes, enlace y resultados. Solo se usan las funciones predeterminadas y las pruebas no marcadas para omitir. El éxito de la tarea no garantiza FPS ni compatibilidad con dispositivos.
+En Ubuntu 24.04, instala también `gstreamer1.0-plugins-base` para `videotestsrc`, `videoconvertscale` y `appsink`. El paquete `libgstreamer1.0-0` aporta `identity` y `capsfilter`. La CI comprueba cada elemento con `gst-inspect-1.0` de `gstreamer1.0-tools` antes de compilar. Si falta alguno, revisa los paquetes de ejecución. Las bibliotecas de desarrollo por sí solas no garantizan que esté disponible el vídeo sintético de [la prueba de escritorio](../../frost-ui/desktop/src/stream.rs).
+
+La prueba `stream::tests::converts_and_letterboxes_real_video` sigue activa. Solo se usan las funciones predeterminadas y las pruebas no marcadas para omitir. El éxito de la tarea no garantiza FPS ni compatibilidad con dispositivos.
 
 ### GPU y sesión gráfica pendientes
 

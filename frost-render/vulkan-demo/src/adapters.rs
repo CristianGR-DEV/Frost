@@ -9,6 +9,55 @@ pub struct DeviceKey {
     pub driver_uuid: [u8; 16],
 }
 
+impl DeviceKey {
+    fn validate(self) -> Result<Self, &'static str> {
+        if self.device_uuid == [0; 16] || self.driver_uuid == [0; 16] {
+            return Err("missing stable Vulkan identity");
+        }
+        Ok(self)
+    }
+}
+
+impl std::fmt::Display for DeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.device_uuid {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, ":")?;
+        for byte in self.driver_uuid {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for DeviceKey {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        fn uuid(s: &str) -> Result<[u8; 16], &'static str> {
+            if s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err("expected 32 hexadecimal digits per UUID");
+            }
+            let mut bytes = [0; 16];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "invalid UUID")?;
+            }
+            Ok(bytes)
+        }
+        let (device, driver) = value.split_once(':').ok_or("expected deviceUUID:driverUUID")?;
+        Self {
+            device_uuid: uuid(device)?,
+            driver_uuid: uuid(driver)?,
+        }
+        .validate()
+    }
+}
+
+fn software(kind: vk::PhysicalDeviceType, name: &str) -> bool {
+    kind == vk::PhysicalDeviceType::CPU || name.to_ascii_lowercase().contains("llvmpipe")
+}
+
 #[derive(Clone, Debug)]
 pub struct Adapter {
     pub key: DeviceKey,
@@ -19,7 +68,6 @@ pub struct Adapter {
     pub limits: Limits,
     pub memory_budget_supported: bool,
     pub load_path: Option<String>,
-    pub(crate) legacy: bool,
     pub(crate) family: u32,
     pub(crate) timestamp_bits: u32,
     pub(crate) period_ns: f64,
@@ -47,13 +95,14 @@ pub(crate) struct Candidate {
 pub(crate) fn select<T>(
     items: &[T],
     requested: Option<DeviceKey>,
-    describe: impl Fn(&T) -> (DeviceKey, bool),
+    describe: impl Fn(&T) -> DeviceKey,
 ) -> Result<usize, String> {
     if let Some(key) = requested {
+        key.validate()?;
         let mut matches = items
             .iter()
             .enumerate()
-            .filter(|(_, item)| describe(item).0 == key);
+            .filter(|(_, item)| describe(item) == key);
         let (index, _) = matches
             .next()
             .ok_or_else(|| format!("requested Vulkan device/driver unavailable: {key:?}"))?;
@@ -62,12 +111,9 @@ pub(crate) fn select<T>(
         }
         return Ok(index);
     }
-    // Preserve the established default on this machine. Otherwise respect
-    // loader order among compatible devices. Explicit choices never fall back.
-    items
-        .iter()
-        .position(|item| describe(item).1)
-        .or_else(|| (!items.is_empty()).then_some(0))
+    // Loader order after compatibility checks. Never rank by product name.
+    (!items.is_empty())
+        .then_some(0)
         .ok_or_else(|| "no eligible Vulkan compute device".to_owned())
 }
 
@@ -98,7 +144,7 @@ unsafe fn inspect(
     if props.api_version < vk::API_VERSION_1_2 {
         return Err("Vulkan 1.2 required".into());
     }
-    if props.device_type == vk::PhysicalDeviceType::CPU {
+    if software(props.device_type, name) {
         return Err("software device".into());
     }
     let l = &props.limits;
@@ -184,7 +230,7 @@ unsafe fn inspect(
         key: DeviceKey {
             device_uuid: id.device_uuid,
             driver_uuid: id.driver_uuid,
-        },
+        }.validate()?,
         name: name.to_owned(),
         driver: CStr::from_ptr(driver.driver_info.as_ptr())
             .to_string_lossy()
@@ -198,7 +244,6 @@ unsafe fn inspect(
         },
         memory_budget_supported: has(ash::ext::memory_budget::NAME),
         load_path,
-        legacy: name.contains("RX 6700 XT") && driver.driver_id == vk::DriverId::MESA_RADV,
         family: family as u32,
         timestamp_bits: families[family].timestamp_valid_bits,
         period_ns: l.timestamp_period as f64,
@@ -215,13 +260,35 @@ mod tests {
         }
     }
     #[test]
-    fn exact_identity_beats_preference_and_order() {
-        let items = [(key(1), false), (key(2), true)];
-        assert_eq!(select(&items, None, |x| *x), Ok(1));
-        assert_eq!(select(&items, Some(key(1)), |x| *x), Ok(0));
+    fn loader_order_and_exact_identity() {
+        let intel = key(1);
+        let nvidia = DeviceKey { device_uuid: [3; 16], ..key(2) };
+        let items = [intel, nvidia, key(2)];
+        assert_eq!(select(&items, None, |x| *x), Ok(0));
+        assert_eq!(select(&items, Some(nvidia), |x| *x), Ok(1));
+        assert_eq!(select(&items, Some(key(2)), |x| *x), Ok(2));
         assert!(select(&items, Some(key(3)), |x| *x).is_err());
-        assert!(select(&[items[0]; 2], Some(key(1)), |x| *x).is_err());
-        assert_eq!(select(&items[..1], None, |x| *x), Ok(0));
+        assert!(select(&[intel; 2], Some(intel), |x| *x).is_err());
         assert!(select(&items[..0], None, |x| *x).is_err());
+    }
+
+    #[test]
+    fn optical_key_format() {
+        let value = format!("{}:{}", "01".repeat(16), "AB".repeat(16));
+        assert_eq!(value.parse::<DeviceKey>(), Ok(key(0xab)));
+        assert_eq!(key(0xab).to_string(), value.to_ascii_lowercase());
+        for bad in ["", "0:1", &value[1..], &value.replace(':', "-"),
+                    &value.replace("01", "00"), &value.replace("AB", "00"),
+                    &value.replace("01", "é")] {
+            assert!(bad.parse::<DeviceKey>().is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_software_even_if_misclassified() {
+        assert!(software(vk::PhysicalDeviceType::CPU, "software"));
+        assert!(software(vk::PhysicalDeviceType::OTHER, "LLVMpipe (LLVM)"));
+        assert!(!software(vk::PhysicalDeviceType::INTEGRATED_GPU, "Intel UHD"));
+        assert!(!software(vk::PhysicalDeviceType::DISCRETE_GPU, "NVIDIA RTX 3050"));
     }
 }

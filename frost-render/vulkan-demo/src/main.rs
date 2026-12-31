@@ -302,6 +302,27 @@ fn scale(device: &mut gpu::Gpu, factors: &[u32]) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [flag] if flag == "--list-adapters" => {
+            let (devices, rejected) = gpu::adapters()?;
+            for reason in rejected {
+                println!("FG incompatible: {reason}");
+            }
+            for info in &devices {
+                let status = if devices.iter().filter(|a| a.key == info.key).count() != 1 {
+                    "FG desactivada: identidad ambigua".to_owned()
+                } else {
+                    match gpu::preflight(info) {
+                        Ok(()) => "FG: comprobación inicial superada".to_owned(),
+                        Err(e) => format!("FG desactivada: {e}"),
+                    }
+                };
+                println!("{} / {} FROST_OPTICAL_KEY={} {status}", info.name, info.driver, info.key);
+            }
+            if devices.is_empty() {
+                println!("Sin adaptadores Vulkan compatibles para FG");
+            }
+            Ok(())
+        }
         [] => gpu::run(suite),
         [flag] if flag == "--sequential" => gpu::run(sequential_checks::small),
         [flag] if flag == "--sequential-scale" => gpu::run(sequential_checks::bench),
@@ -311,7 +332,7 @@ fn main() -> Result<()> {
         [flag] if flag == "--scale" => gpu::run(|gpu| scale(gpu, &[2])),
         [flag] if flag == "--multi" => gpu::run(|gpu| scale(gpu, &[3, 4])),
         _ => Err(
-            "usage: frost-vulkan-demo [--scale|--multi|--flow|--flow-scale|--confidence|--sequential|--sequential-scale]".into(),
+            "usage: frost-vulkan-demo [--list-adapters|--scale|--multi|--flow|--flow-scale|--confidence|--sequential|--sequential-scale]".into(),
         ),
     }
 }
@@ -360,27 +381,27 @@ mod tests {
         assert_eq!(gpu::decode(&[1 << 24]).unwrap(), Outcome::Skip);
     }
     #[test]
-    #[ignore = "requires idle RX 6700 XT with RADV; optional sequential benchmark"]
+    #[ignore = "requires idle compatible GPU with load monitoring; optional sequential benchmark"]
     fn sequential_hardware_benchmark() -> Result<()> {
         gpu::run(sequential_checks::bench)
     }
     #[test]
-    #[ignore = "requires idle RX 6700 XT with RADV; optional sequential fixtures"]
+    #[ignore = "requires idle compatible GPU with load monitoring; optional sequential fixtures"]
     fn sequential_hardware() -> Result<()> {
         gpu::run(sequential_checks::small)
     }
     #[test]
-    #[ignore = "requires idle RX 6700 XT with RADV; optional flow-scale measurement"]
+    #[ignore = "requires idle compatible GPU with load monitoring; optional flow-scale measurement"]
     fn flow_scale_hardware_benchmark() -> Result<()> {
         gpu::run(flow_checks::bench)
     }
     #[test]
-    #[ignore = "requires idle RX 6700 XT with RADV; optional confidence tests"]
+    #[ignore = "requires idle compatible GPU with load monitoring; optional confidence tests"]
     fn confidence_hardware() -> Result<()> {
         gpu::run(confidence_checks::small)
     }
     #[test]
-    #[ignore = "requires idle RX 6700 XT with RADV"]
+    #[ignore = "requires idle compatible GPU with load monitoring"]
     fn hardware() -> Result<()> {
         gpu::run(suite)
     }

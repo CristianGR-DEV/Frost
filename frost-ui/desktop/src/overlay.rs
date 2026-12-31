@@ -53,6 +53,52 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// Both openers invoke the callback synchronously, only after device setup.
+// Once playback starts, propagate every error without restarting capture.
+fn finish_open(
+    started: bool,
+    result: Result<()>,
+    originals: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match result {
+        Err(reason) if !started => {
+            eprintln!("FG desactivada al abrir Vulkan. Se mantienen originales y escalado. {reason}");
+            originals()
+        }
+        other => other,
+    }
+}
+
+fn play_optical_or_originals(
+    render: impl FnOnce(&mut gpu::Gpu) -> Result<()>,
+    originals: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut started = false;
+    let result = open_optical(|device| {
+        started = true;
+        device.set_live();
+        render(device)
+    });
+    finish_open(started, result, originals)
+}
+
+#[test]
+fn only_open_failure_starts_originals() {
+    let mut calls = 0;
+    let result = finish_open(false, Err("counter unavailable".into()), || {
+        calls += 1;
+        Ok(())
+    });
+    assert!(result.is_ok());
+    assert_eq!(calls, 1);
+    let result = finish_open(true, Err("capture failed".into()), || panic!("restarted"));
+    assert_eq!(result.unwrap_err().to_string(), "capture failed");
+    assert!(finish_open(true, Ok(()), || panic!("restarted")).is_ok());
+    let result = finish_open(false, Err("no GPU".into()), || Err("surface failed".into()));
+    assert_eq!(result.unwrap_err().to_string(), "surface failed");
+}
+
 x11rb::atom_manager! { Atoms: Cookies{
     _NET_CLIENT_LIST, _NET_ACTIVE_WINDOW, _NET_WM_NAME, UTF8_STRING,
     _NET_WM_PID,_NET_WM_STATE,_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER,
@@ -507,12 +553,70 @@ impl Drop for NamedPixmap<'_> {
 }
 
 const STALE_LIMIT: Duration = Duration::from_millis(200);
+#[derive(Default)]
 struct WatchState {
     active: AtomicBool,
     stop: AtomicBool,
     tripped: AtomicBool,
     pulse: AtomicU64,
+    displayed: AtomicU64,
 }
+impl WatchState {
+    fn expired(&self, now: u64) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+            && [self.pulse.load(Relaxed), self.displayed.load(Relaxed)]
+                .into_iter()
+                .any(|stamp| now.saturating_sub(stamp) >= STALE_LIMIT.as_millis() as u64)
+    }
+
+    fn retire(&self, now: u64, stopping: bool) -> bool {
+        if stopping || self.expired(now) {
+            self.tripped.store(true, Relaxed);
+        }
+        self.tripped.load(Relaxed)
+    }
+
+    fn tick(
+        &self,
+        now: u64,
+        stopping: bool,
+        shared: Option<&Mutex<Stats>>,
+        hide: impl FnOnce(),
+    ) -> bool {
+        if !self.retire(now, stopping) {
+            return false;
+        }
+        // Repeat on every tick, even after reporting, to cover late X11 maps.
+        hide();
+        if let Some(shared) = shared {
+            let Ok(mut stats) = shared.try_lock() else {
+                return false;
+            };
+            stats.health = if stopping {
+                CaptureHealth::HiddenTarget
+            } else {
+                CaptureHealth::UnchangedPassthrough
+            };
+            stats.output = None;
+            stats.processing = None;
+            stats.capture_size = None;
+            stats.effective_filter = None;
+            stats.rolling = None;
+        }
+        true
+    }
+}
+
+fn motion_ready(warmup: &mut Option<Instant>, now: Instant) -> bool {
+    if warmup.is_some_and(|last| now.saturating_duration_since(last) < STALE_LIMIT) {
+        *warmup = None;
+        true
+    } else {
+        *warmup = Some(now);
+        false
+    }
+}
+
 struct Watchdog {
     state: Arc<WatchState>,
     start: Instant,
@@ -529,51 +633,22 @@ impl Watchdog {
         // worker is blocked in readback, scaling or GPU fence. Only owns the
         // ID of this Frost-created overlay, never the source or another window.
         let (connection, _) = x11rb::connect(None)?;
-        let state = Arc::new(WatchState {
-            active: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            tripped: AtomicBool::new(false),
-            pulse: AtomicU64::new(0),
-        });
+        let state = Arc::new(WatchState::default());
         let start = Instant::now();
         let guard = state.clone();
         let stopping = cancel.clone();
         let worker = thread::spawn(move || {
+            let mut pending = shared.as_deref();
             while !guard.stop.load(Relaxed) {
                 let elapsed = start.elapsed().as_millis() as u64;
                 let stopping = stopping.as_ref().is_some_and(|stop| stop.load(Relaxed));
-                if stopping
-                    || (guard.active.load(Relaxed)
-                        && elapsed.saturating_sub(guard.pulse.load(Relaxed))
-                            >= STALE_LIMIT.as_millis() as u64)
-                {
-                    let first = !guard.tripped.swap(true, Relaxed);
-                    guard.active.store(false, Relaxed);
-                    if first {
-                        if let Some(shared) = &shared {
-                            if let Ok(mut stats) = shared.lock() {
-                                stats.health = if stopping {
-                                    CaptureHealth::HiddenTarget
-                                } else {
-                                    CaptureHealth::UnchangedPassthrough
-                                };
-                                stats.output = None;
-                                stats.processing = None;
-                                stats.capture_size = None;
-                                stats.effective_filter = None;
-                                stats.rolling = None;
-                            }
-                        }
-                    }
-                }
-                // The old surface is permanently invalid once tripped. Repeat
-                // unmap while it still exists; this also handles a late map
-                // request that was already queued on the owner connection.
-                if guard.tripped.load(Relaxed) {
+                if guard.tick(elapsed, stopping, pending, || {
                     if let Ok(cookie) = connection.unmap_window(window) {
                         cookie.ignore_error();
                         let _ = connection.flush();
                     }
+                }) {
+                    pending = None;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -590,19 +665,113 @@ impl Watchdog {
             .pulse
             .store(self.start.elapsed().as_millis() as u64, Relaxed);
     }
-    fn arm(&self) {
-        self.touch();
-        self.state.active.store(true, Relaxed);
+    fn arm(&self, frame: Instant) {
+        self.displayed(frame);
+        self.state.active.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn displayed(&self, frame: Instant) {
+        let stamp = frame.saturating_duration_since(self.start).as_millis() as u64;
+        self.state.displayed.store(stamp, Relaxed);
     }
     fn tripped(&self) -> bool {
-        self.state.tripped.load(Relaxed)
-            || self.cancel.as_ref().is_some_and(|stop| stop.load(Relaxed))
+        self.state.retire(
+            self.start.elapsed().as_millis() as u64,
+            self.cancel.as_ref().is_some_and(|stop| stop.load(Relaxed)),
+        )
+    }
+    fn allows(&self, frame: Instant, now: Instant) -> bool {
+        if now.saturating_duration_since(frame) >= STALE_LIMIT {
+            self.state.tripped.store(true, Relaxed);
+        }
+        !self.tripped()
     }
     fn ready(&self) {
         self.state.active.store(false, Relaxed);
         self.touch();
     }
 }
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn hide_precedes_stats_and_retries_without_waiting() {
+        let state = WatchState::default();
+        let shared = Mutex::new(Stats::default());
+        let locked = shared.lock().unwrap();
+        let mut hides = 0;
+        assert!(!state.tick(0, true, Some(&shared), || hides += 1));
+        assert_eq!(hides, 1);
+        drop(locked);
+        assert!(state.tick(1, true, Some(&shared), || {
+            assert!(shared.try_lock().is_ok());
+            hides += 1;
+        }));
+        assert_eq!(hides, 2);
+        assert_eq!(shared.lock().unwrap().health, CaptureHealth::HiddenTarget);
+    }
+
+    #[test]
+    fn fresh_source_cannot_renew_old_output_or_revive_surface() {
+        let state = WatchState::default();
+        let limit = STALE_LIMIT.as_millis() as u64;
+        state.pulse.store(limit - 1, Relaxed);
+        state.active.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!state.retire(limit - 1, false));
+        assert!(state.retire(limit, false));
+        state.displayed.store(limit, Relaxed);
+        assert!(state.retire(limit, false));
+    }
+
+    #[test]
+    fn retired_surface_stays_hidden_while_replacement_waits_for_motion() {
+        let old = WatchState::default();
+        let next = WatchState::default();
+        let limit = STALE_LIMIT.as_millis() as u64;
+        old.active.store(true, std::sync::atomic::Ordering::Release);
+        let mut hides = 0;
+        let mut warmup = None;
+        let start = Instant::now();
+        assert!(!motion_ready(&mut warmup, start));
+        for n in 1..=5 {
+            assert!(old.tick(n * limit, false, None, || hides += 1));
+            assert!(!next.retire(n * limit, false));
+        }
+        assert_eq!(hides, 5);
+        let resumed = start + Duration::from_millis(5 * limit);
+        assert!(!motion_ready(&mut warmup, resumed));
+        assert!(motion_ready(&mut warmup, resumed + Duration::from_millis(30)));
+        next.pulse.store(5 * limit + 30, Relaxed);
+        next.displayed.store(5 * limit + 30, Relaxed);
+        next.active.store(true, std::sync::atomic::Ordering::Release);
+        for i in 2..=20 {
+            let now = 5 * limit + i * 30;
+            assert!(!next.retire(now, false));
+            next.pulse.store(now, Relaxed);
+            next.displayed.store(now, Relaxed);
+        }
+        assert!(old.retire(9 * limit, false));
+    }
+
+    #[test]
+    fn stale_first_map_is_refused_and_recovery_needs_two_recent_changes() {
+        let start = Instant::now();
+        let watch = Watchdog {
+            state: Arc::new(WatchState::default()),
+            start,
+            worker: None,
+            cancel: None,
+        };
+        assert!(!watch.allows(start, start + STALE_LIMIT));
+        assert!(!watch.allows(start + STALE_LIMIT, start + STALE_LIMIT));
+        let mut warmup = None;
+        assert!(!motion_ready(&mut warmup, start));
+        assert!(!motion_ready(&mut warmup, start + STALE_LIMIT));
+        assert!(motion_ready(&mut warmup, start + STALE_LIMIT + Duration::from_millis(1)));
+        assert!(warmup.is_none());
+    }
+}
+
 impl Drop for Watchdog {
     fn drop(&mut self) {
         self.state.active.store(false, Relaxed);
@@ -840,17 +1009,11 @@ impl<'a> Surface<'a> {
                 return Ok(false);
             }
             let now = Instant::now();
-            if self
-                .warmup
-                .is_some_and(|last| now.duration_since(last) <= STALE_LIMIT)
-            {
-                self.watch.as_ref().unwrap().ready();
-                self.health = CaptureHealth::Waiting;
-                self.warmup = None;
-            } else {
-                self.warmup = Some(now);
+            if !motion_ready(&mut self.warmup, now) {
                 return Ok(false);
             }
+            self.watch.as_ref().unwrap().ready();
+            self.health = CaptureHealth::Waiting;
         }
         if changed {
             self.watch.as_ref().unwrap().touch();
@@ -859,10 +1022,11 @@ impl<'a> Surface<'a> {
     }
     #[cfg(test)]
     fn show(&mut self, rgb: &[u8], panel: Option<&hud::Panel>) -> Result<bool> {
-        self.show_measured(rgb, panel, None)
+        self.show_measured(Instant::now(), rgb, panel, None)
     }
     fn show_measured(
         &mut self,
+        frame: Instant,
         rgb: &[u8],
         panel: Option<&hud::Panel>,
         mut diag: Option<&mut Diagnostics>,
@@ -910,6 +1074,10 @@ impl<'a> Surface<'a> {
         {
             return Ok(false);
         }
+        let watch = self.watch.as_ref().unwrap();
+        if !watch.allows(frame, Instant::now()) {
+            return Ok(false);
+        }
         let present_started = diag.as_ref().and_then(|d| d.begin());
         if !self.mapped {
             c.change_window_attributes(
@@ -917,11 +1085,14 @@ impl<'a> Surface<'a> {
                 &ChangeWindowAttributesAux::new().background_pixmap(self.buffer),
             )?
             .check()?;
-            self.watch.as_ref().unwrap().arm();
+            watch.arm(frame);
+            if !watch.allows(frame, Instant::now()) {
+                return Ok(false);
+            }
             c.map_window(self.window)?.check()?;
             self.mapped = true;
         }
-        if self.watch_tripped() {
+        if !watch.allows(frame, Instant::now()) {
             return Ok(false);
         }
         c.copy_area(
@@ -936,6 +1107,10 @@ impl<'a> Surface<'a> {
             size.height,
         )?
         .check()?;
+        if !watch.allows(frame, Instant::now()) {
+            return Ok(false);
+        }
+        watch.displayed(frame);
         if let Some(d) = diag.as_deref_mut() {
             d.stage(Stage::Present, present_started);
         }
@@ -990,6 +1165,26 @@ impl Target {
             && self.rect(None)? == Some(rect))
     }
 
+    // Focus may change between deadline selection and worker startup.
+    // Keep the selected XID and validate it before opening any GPU resources.
+    #[cfg(feature = "large-output-experimental")]
+    fn wait_for_optical_target(
+        &self,
+        stop: &AtomicBool,
+        stats: &Mutex<Stats>,
+        plan: Plan,
+    ) -> Result<bool> {
+        while !stop.load(Relaxed) && self.events()? {
+            if let Some(rect) = self.rect(None)? {
+                self.validate_geometry(rect, plan, true)?;
+                return Ok(!stop.load(Relaxed));
+            }
+            stats.lock().unwrap().health = CaptureHealth::HiddenTarget;
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(false)
+    }
+
     pub fn run(
         self,
         stop: &Arc<AtomicBool>,
@@ -999,13 +1194,11 @@ impl Target {
         fg: bool,
     ) -> std::result::Result<(), String> {
         #[cfg(feature = "large-output-experimental")]
-        if fg {
-            let rect = self
-                .rect(None)
-                .map_err(|e| e.to_string())?
-                .ok_or("Ventana no disponible")?;
-            self.validate_geometry(rect, plan, fg)
-                .map_err(|e| e.to_string())?;
+        if fg && !self
+            .wait_for_optical_target(stop, stats, plan)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
         }
         let result = if fg {
             #[cfg(test)]
@@ -1015,10 +1208,10 @@ impl Target {
                     .map_err(|e| e.to_string());
             }
             {
-                open_optical(|device| {
-                    device.set_live();
-                    self.play(stop, stats, hud, plan, true, Some(device), None)
-                })
+                play_optical_or_originals(
+                    |device| self.play(stop, stats, hud, plan, true, Some(device), None),
+                    || self.play(stop, stats, hud, plan, false, None, None),
+                )
             }
         } else {
             self.play(stop, stats, hud, plan, false, None, None)
@@ -1037,13 +1230,11 @@ impl Target {
             return self.run(stop, stats, hud, plan, false);
         }
         #[cfg(feature = "large-output-experimental")]
+        if !self
+            .wait_for_optical_target(stop, stats, plan)
+            .map_err(|e| e.to_string())?
         {
-            let rect = self
-                .rect(None)
-                .map_err(|e| e.to_string())?
-                .ok_or("Ventana no disponible")?;
-            self.validate_geometry(rect, plan, true)
-                .map_err(|e| e.to_string())?;
+            return Ok(());
         }
         if options.mode == GenerationMode::X2 && options.policy == GenerationPolicy::MaximizeCopies
         {
@@ -1053,16 +1244,16 @@ impl Target {
                     .play(stop, stats, hud, plan, true, None, Some(options))
                     .map_err(|e| e.to_string());
             }
-            return open_optical(|device| {
-                device.set_live();
-                self.play(stop, stats, hud, plan, true, Some(device), Some(options))
-            })
+            return play_optical_or_originals(
+                |device| self.play(stop, stats, hud, plan, true, Some(device), Some(options)),
+                || self.play(stop, stats, hud, plan, false, None, None),
+            )
             .map_err(|e| e.to_string());
         }
-        let result = open_optical(|device| {
-            device.set_live();
-            self.play_cadenced(stop, stats, hud, plan, options, device)
-        });
+        let result = play_optical_or_originals(
+            |device| self.play_cadenced(stop, stats, hud, plan, options, device),
+            || self.play(stop, stats, hud, plan, false, None, None),
+        );
         result.map_err(|e| e.to_string())
     }
 
@@ -1284,7 +1475,12 @@ impl Target {
                 if let Some((kind, source_at, pixels, id)) = cadence.next(now, &mut stats) {
                     let copied = Instant::now();
                     if stop.load(Relaxed)
-                        || !view.show_measured(&pixels, panel.as_deref(), Some(&mut diag))?
+                        || !view.show_measured(
+                            epoch + source_at,
+                            &pixels,
+                            panel.as_deref(),
+                            Some(&mut diag),
+                        )?
                     {
                         break 'surface;
                     }
@@ -1364,6 +1560,9 @@ impl Target {
                     view.health,
                     CaptureHealth::UnchangedPassthrough | CaptureHealth::Reacquiring
                 );
+            // Destroy the old overlay before publishing stats or waiting on a
+            // contended lock. Its watchdog must never report into a new epoch.
+            drop(view);
             if require_motion {
                 stats.output = None;
                 stats.processing = None;
@@ -1659,6 +1858,7 @@ impl Target {
                                         let t = Instant::now();
                                         if stop.load(Relaxed)
                                             || !view.show_measured(
+                                                at,
                                                 &mid,
                                                 panel.as_deref(),
                                                 Some(&mut diag),
@@ -1690,7 +1890,7 @@ impl Target {
                 }
                 let copy_started = Instant::now();
                 if stop.load(Relaxed)
-                    || !view.show_measured(&rgb, panel.as_deref(), Some(&mut diag))?
+                    || !view.show_measured(at, &rgb, panel.as_deref(), Some(&mut diag))?
                 {
                     break;
                 }
@@ -1736,6 +1936,9 @@ impl Target {
                     view.health,
                     CaptureHealth::UnchangedPassthrough | CaptureHealth::Reacquiring
                 );
+            // Destroy the old overlay before publishing stats or waiting on a
+            // contended lock. Its watchdog must never report into a new epoch.
+            drop(view);
             if require_motion {
                 stats.output = None;
                 stats.processing = None;
@@ -2888,8 +3091,10 @@ mod tests {
                 .data[..3]
                 .to_vec()
         };
-        assert_eq!(pixel(overlay, 8, 8), [244, 225, 135]);
-        assert_eq!(pixel(id, 8, 8), [0x56, 0x34, 0x12]);
+        // Sample the flat top padding, away from rounded corners and text.
+        // The default HUD blends BGR [28, 19, 13] at 82% over the source.
+        assert_eq!(pixel(overlay, 24, 12), [38, 25, 14]);
+        assert_eq!(pixel(id, 24, 12), [0x56, 0x34, 0x12]);
         thread::sleep(Duration::from_millis(120));
         app.update(Message::Tick(Instant::now()));
         assert_eq!(app.stats.source, 1, "HUD leaked into source");

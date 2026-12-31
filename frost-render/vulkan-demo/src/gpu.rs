@@ -485,6 +485,37 @@ fn validate_inputs(a: &[u8], b: &[u8], w: usize, h: usize, r: i32) -> Result<()>
 /// Report 0..=100 for this exact device or an error if unavailable.
 pub type LoadMonitor = fn(DeviceKey) -> std::io::Result<u32>;
 
+fn load(key: DeviceKey, path: Option<&str>, monitor: Option<LoadMonitor>) -> Result<u32> {
+    let value = match monitor {
+        Some(read) => read(key)?,
+        None => fs::read_to_string(path.ok_or("GPU load monitor unavailable")?)?
+            .trim()
+            .parse::<u32>()?,
+    };
+    if value > 100 {
+        return Err("GPU load reading outside 0..=100".into());
+    }
+    Ok(value)
+}
+
+#[test]
+fn unavailable_counter_is_never_idle() {
+    let key = DeviceKey { device_uuid: [1; 16], driver_uuid: [2; 16] };
+    assert!(load(key, None, None).is_err());
+    assert!(load(key, None, Some(|_| Err(std::io::ErrorKind::NotFound.into()))).is_err());
+    assert!(load(key, None, Some(|_| Ok(101))).is_err());
+    assert_eq!(load(key, None, Some(|k| Ok(k.driver_uuid[0] as u32))).unwrap(), 2);
+    assert_eq!(load(key, None, Some(|_| Ok(0))).unwrap(), 0);
+}
+
+/// Check the fixed demo buffer and sample the device counter, without creating a logical device.
+pub fn preflight(info: &Adapter) -> Result<()> {
+    info.capacity(MAX_WIDTH as u32, MAX_HEIGHT as u32, MAX_SLOTS as u32, Grid::Native8)?;
+    load(info.key, info.load_path.as_deref(), None)?;
+    Ok(())
+}
+
+
 // Retain the creating instance and physical handle together for subsequent
 // budget queries. The instance must outlive the logical device.
 struct InstanceOwner(Instance);
@@ -517,7 +548,10 @@ pub fn adapters() -> Result<(Vec<Adapter>, Vec<String>)> {
 }
 
 pub fn run(test: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
-    open(Opening::Legacy(None), None, test)
+    match std::env::var_os("FROST_OPTICAL_KEY") {
+        Some(pin) => run_on(pin.to_str().ok_or("invalid FROST_OPTICAL_KEY")?.parse()?, None, test),
+        None => open(Opening::Legacy(None), None, test),
+    }
 }
 
 /// Pin one device/driver pair. Never substitute another adapter, even
@@ -716,20 +750,7 @@ impl Gpu {
     }
 
     fn utilization(&self) -> Result<u32> {
-        let value = if let Some(read) = self.monitor {
-            read(self.adapter.key)?
-        } else {
-            let path = self
-                .adapter
-                .load_path
-                .as_ref()
-                .ok_or("GPU load monitor unavailable")?;
-            fs::read_to_string(path)?.trim().parse::<u32>()?
-        };
-        if value > 100 {
-            return Err("GPU load reading outside 0..=100".into());
-        }
-        Ok(value)
+        load(self.adapter.key, self.adapter.load_path.as_deref(), self.monitor)
     }
 
     unsafe fn new(
@@ -743,40 +764,21 @@ impl Gpu {
         if key.is_none() {
             found.retain(|candidate| {
                 let info = &candidate.info;
-                if info.load_path.is_none() {
-                    rejected.push(format!(
-                        "{}: per-device GPU load counter unavailable",
-                        info.name
-                    ));
-                    return false;
-                }
-                if let Err(reason) = info.capacity(
-                    MAX_WIDTH as u32,
-                    MAX_HEIGHT as u32,
-                    MAX_SLOTS as u32,
-                    Grid::Native8,
-                ) {
+                if let Err(reason) = preflight(info) {
                     rejected.push(format!("{}: {reason}", info.name));
                     return false;
                 }
                 true
             });
         }
-        let index = adapters::select(&found, key, |candidate| {
-            (candidate.info.key, candidate.info.legacy)
-        })
-        .map_err(|why| format!("{why}. Rejections: {}", rejected.join(", ")))?;
+        let index = adapters::select(&found, key, |candidate| candidate.info.key)
+            .map_err(|why| format!("{why}. Rejections: {}", rejected.join(", ")))?;
         let adapters::Candidate { physical, info } = found.swap_remove(index);
-        if info.load_path.is_none() && monitor.is_none() {
-            return Err(format!(
-                "{}: no per-device load counter, supply a LoadMonitor",
-                info.name
-            )
-            .into());
-        }
+        load(info.key, info.load_path.as_deref(), monitor)
+            .map_err(|e| format!("{} [{}]: load unavailable, FG disabled: {e}", info.name, info.key))?;
         let initial = opening.initial_bytes(info.limits, info.memory_budget_supported)?;
         let family = info.family;
-        println!("{} / {}", info.name, info.driver);
+        println!("{} / {} FROST_OPTICAL_KEY={}", info.name, info.driver, info.key);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
@@ -1239,7 +1241,9 @@ impl Gpu {
         }
         let mut approval = None;
         if let Some(run) = budget.as_mut() {
-            let busy = self.utilization()?;
+            let Ok(busy) = self.utilization() else {
+                return Ok(skip(run.policy.reject(SkipReason::BudgetUnavailable)));
+            };
             run.policy.busy(busy);
             // A deadline timeout must NOT release in-use mapped storage.
             // Poll once, without waiting or submitting more work; reclaimed
@@ -1258,8 +1262,12 @@ impl Gpu {
                 Err(reason) => return Ok(skip(reason)),
             }
         } else {
-            if self.live && self.utilization()? >= 50 {
-                return Ok(skip(SkipReason::DeviceBusy));
+            if self.live {
+                match self.utilization() {
+                    Err(_) => return Ok(skip(SkipReason::BudgetUnavailable)),
+                    Ok(value) if value >= 50 => return Ok(skip(SkipReason::DeviceBusy)),
+                    Ok(_) => {}
+                }
             }
             if self.pending.is_pending() {
                 return Err("previous GPU submission did not complete".into());
@@ -1369,10 +1377,20 @@ impl Gpu {
                 &[],
             );
             d.end_command_buffer(cmd)?;
-            let mut busy = self.utilization()?;
             let uploaded_skip = |reason| SequentialBatch {
                 batch: ConfidenceBatch::skipped(slots, n, reason),
                 upload,
+            };
+            let mut busy = match self.utilization() {
+                Ok(value) => value,
+                Err(_) if self.live || budget.is_some() => {
+                    let reason = SkipReason::BudgetUnavailable;
+                    if let Some(run) = budget.as_mut() {
+                        run.policy.reject(reason);
+                    }
+                    return Ok(uploaded_skip(reason));
+                }
+                Err(error) => return Err(error),
             };
             let wait_ns = if let Some(run) = budget.as_mut() {
                 let remaining = run

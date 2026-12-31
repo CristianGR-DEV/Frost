@@ -31,7 +31,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config glslc spirv-tools libvulkan-dev \
             libsystemd-dev libglib2.0-dev libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev libwayland-dev libxkbcommon-dev
+            libgstreamer-plugins-base1.0-dev libwayland-dev libxkbcommon-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-tools
+          for element in videotestsrc identity capsfilter videoconvertscale appsink; do
+            echo "Checking GStreamer element $element"
+            gst-inspect-1.0 "$element" > /dev/null
+          done
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           rustc -Vv
           cargo -V
