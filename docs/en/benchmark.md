@@ -17,6 +17,8 @@
 | Desktop | 87 | 15 |
 | **Total** | **270** | **28** |
 
+**Opt-in device load monitor.** `FROST_NVML=1` enables the optional local NVIDIA NVML reader. Run `frost-vulkan-demo --list-adapters` with that variable, and copy the exact printed `FROST_OPTICAL_KEY` (device and driver UUID) for the chosen adapter before starting Frost. The initial NVIDIA RTX 3050 preflight was verified by matching PCI and device UUID. It is not a frame-generation performance test. Intel UHD lacks the required readable device-load counter in the tested configuration; keep generation off and preserve originals and scaling. The cached NVIDIA reading is whole-device utilization, not Frost-only or a measure of presented FPS. Missing or stale samples are not interpreted as zero. A private 720p source-only output check with Intel passed; physical presentation remains unmeasured.
+
 ## Test matrix
 
 Every physical measurement below is pending. Record eligibility, functional outcome and performance separately. A rejected configuration has no throughput result.

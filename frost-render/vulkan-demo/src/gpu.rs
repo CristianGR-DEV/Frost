@@ -508,10 +508,25 @@ fn unavailable_counter_is_never_idle() {
     assert_eq!(load(key, None, Some(|_| Ok(0))).unwrap(), 0);
 }
 
+// NVML is opt-in. Keep caller-provided monitors authoritative.
+fn nvml_enabled() -> bool {
+    std::env::var_os("FROST_NVML").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn device_monitor(info: &Adapter, monitor: Option<LoadMonitor>) -> Result<Option<crate::nvml::Monitor>> {
+    if monitor.is_none() && nvml_enabled() {
+        if let Some(pci) = info.nvidia_pci {
+            return Ok(Some(crate::nvml::Monitor::start(info.key, pci)?));
+        }
+    }
+    load(info.key, info.load_path.as_deref(), monitor)?;
+    Ok(None)
+}
+
 /// Check the fixed demo buffer and sample the device counter, without creating a logical device.
 pub fn preflight(info: &Adapter) -> Result<()> {
     info.capacity(MAX_WIDTH as u32, MAX_HEIGHT as u32, MAX_SLOTS as u32, Grid::Native8)?;
-    load(info.key, info.load_path.as_deref(), None)?;
+    device_monitor(info, None)?;
     Ok(())
 }
 
@@ -550,6 +565,7 @@ pub fn adapters() -> Result<(Vec<Adapter>, Vec<String>)> {
 pub fn run(test: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
     match std::env::var_os("FROST_OPTICAL_KEY") {
         Some(pin) => run_on(pin.to_str().ok_or("invalid FROST_OPTICAL_KEY")?.parse()?, None, test),
+        None if nvml_enabled() => Err("FROST_NVML requires explicit FROST_OPTICAL_KEY".into()),
         None => open(Opening::Legacy(None), None, test),
     }
 }
@@ -709,6 +725,7 @@ pub struct Gpu {
     objects: Handles,
     adapter: Adapter,
     monitor: Option<LoadMonitor>,
+    nvml: Option<crate::nvml::Monitor>,
     live: bool,
     last_limiter_wait: std::time::Duration,
     pending: PendingFence,
@@ -750,6 +767,9 @@ impl Gpu {
     }
 
     fn utilization(&self) -> Result<u32> {
+        if let Some(reader) = &self.nvml {
+            return Ok(reader.sample(self.adapter.key, std::time::Instant::now())?.0);
+        }
         load(self.adapter.key, self.adapter.load_path.as_deref(), self.monitor)
     }
 
@@ -774,7 +794,7 @@ impl Gpu {
         let index = adapters::select(&found, key, |candidate| candidate.info.key)
             .map_err(|why| format!("{why}. Rejections: {}", rejected.join(", ")))?;
         let adapters::Candidate { physical, info } = found.swap_remove(index);
-        load(info.key, info.load_path.as_deref(), monitor)
+        let nvml = device_monitor(&info, monitor)
             .map_err(|e| format!("{} [{}]: load unavailable, FG disabled: {e}", info.name, info.key))?;
         let initial = opening.initial_bytes(info.limits, info.memory_budget_supported)?;
         let family = info.family;
@@ -796,6 +816,7 @@ impl Gpu {
             device,
             objects: Handles::default(),
             monitor,
+            nvml,
             live: false,
             last_limiter_wait: std::time::Duration::ZERO,
             pending: PendingFence::default(),

@@ -300,10 +300,20 @@ impl Live {
                 )
             };
             let result = if interpolate {
-                gpu::run(|gpu| {
+                // Only recover before playback starts. Do not retry the
+                // callback or mask a failed X2 verification as a success.
+                let mut pending = Some(render);
+                let result = gpu::run(|gpu| {
                     gpu.set_live();
-                    render(Some(gpu))
-                })
+                    pending.take().expect("single playback")(Some(gpu))
+                });
+                match (result, pending) {
+                    (Err(reason), Some(originals)) if !verify => {
+                        eprintln!("FG desactivada, se conservan originales y escalado: {reason}");
+                        originals(None)
+                    }
+                    (result, _) => result,
+                }
             } else {
                 render(None)
             };

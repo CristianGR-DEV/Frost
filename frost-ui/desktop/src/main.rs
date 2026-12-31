@@ -219,6 +219,7 @@ struct App {
     capture_freshness: capture_status::Freshness,
     error: Option<String>,
     verify: bool,
+    verify_off: bool,
     profiles: Vec<Profile>,
     selected: usize,
     removing: bool,
@@ -344,6 +345,7 @@ impl App {
             capture_freshness: Default::default(),
             error: None,
             verify: false,
+            verify_off: false,
             profiles: vec![Profile::new("Global"), demo],
             selected: 0,
             removing: false,
@@ -389,8 +391,9 @@ impl App {
     fn boot() -> (Self, iced::Task<Message>) {
         let mut app = Self::new();
         let flag = std::env::args().nth(1);
-        if matches!(flag.as_deref(), Some("--prueba" | "--prueba-720")) {
-            if flag.as_deref() == Some("--prueba-720") {
+        if matches!(flag.as_deref(), Some("--prueba" | "--prueba-720" | "--prueba-720-off")) {
+            app.verify_off = flag.as_deref() == Some("--prueba-720-off");
+            if app.verify_off || flag.as_deref() == Some("--prueba-720") {
                 app.profiles[1].resolution = Resolution::HD;
             }
             app.profiles[1].scale = OFF;
@@ -410,7 +413,11 @@ impl App {
             if self.stats.source >= 40 {
                 self.update(Message::Stop);
                 let stats = self.stats;
-                assert_eq!(stats.generated + 1, stats.source);
+                if self.verify_off {
+                    assert_eq!(stats.generated, 0);
+                } else {
+                    assert_eq!(stats.generated + 1, stats.source);
+                }
                 assert_eq!(stats.presented, stats.generated + stats.source);
                 println!("Comprobación de salida correcta {stats:?}");
                 return iced::exit();
@@ -723,7 +730,7 @@ impl App {
                     return;
                 }
                 let launch = if self.verify {
-                    Launch::Legacy { interpolate: true }
+                    Launch::Legacy { interpolate: !self.verify_off }
                 } else {
                     match p.generation_launch() {
                         Ok(launch) => launch,

@@ -17,6 +17,8 @@
 | Desktop | 87 | 15 |
 | **Total** | **270** | **28** |
 
+**Monitor de carga opcional.** `FROST_NVML=1` habilita el lector local NVML de NVIDIA. Ejecuta `frost-vulkan-demo --list-adapters` con esa variable y copia exactamente el `FROST_OPTICAL_KEY` (UUID del dispositivo y del controlador) que muestre el adaptador elegido antes de iniciar Frost. La comprobación inicial de la RTX 3050 verificó PCI y UUID del dispositivo; no es una prueba de rendimiento generando fotogramas. Intel UHD carece del contador legible exigido en la configuración probada; mantén la generación apagada y conserva originales y escalado. El dato de NVIDIA en caché es ocupación del dispositivo completo, no solo Frost ni FPS visibles. La ausencia o caducidad de la lectura no se interpreta como cero. Pasó una comprobación privada de salida 720p sin generación con Intel; no hay medición física de pantalla.
+
 ## Matriz de pruebas
 
 Todas las mediciones físicas siguientes están pendientes. Separa requisitos, resultado funcional y rendimiento. Una configuración rechazada carece de medición de rendimiento.

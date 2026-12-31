@@ -67,6 +67,7 @@ pub struct Adapter {
     /// a particular buffer. Never interpret this value as free memory.
     pub limits: Limits,
     pub memory_budget_supported: bool,
+    pub(crate) nvidia_pci: Option<(u32, u32, u32, u32)>,
     pub load_path: Option<String>,
     pub(crate) family: u32,
     pub(crate) timestamp_bits: u32,
@@ -243,6 +244,8 @@ unsafe fn inspect(
             coherent_budget_remaining: None,
         },
         memory_budget_supported: has(ash::ext::memory_budget::NAME),
+        nvidia_pci: (props.vendor_id == 0x10de && has(ash::ext::pci_bus_info::NAME))
+            .then_some((pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function)),
         load_path,
         family: family as u32,
         timestamp_bits: families[family].timestamp_valid_bits,
