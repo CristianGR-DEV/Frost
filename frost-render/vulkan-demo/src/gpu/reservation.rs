@@ -1,0 +1,190 @@
+//! Frame storage belongs to exactly one logical device. No adapter rediscovery
+//! or device migration is allowed during a resize.
+use super::{vk, Device, Gpu, Result};
+use crate::capacity::{self, Grid, ReservationPlan};
+
+#[derive(Default)]
+pub(super) struct Frames {
+    // None only for the empty placeholder during setup and destruction.
+    owner: Option<Device>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    heap: usize,
+    pub(super) mapped: usize,
+    pub(super) mapped_bytes: u64,
+    pub(super) allocation_bytes: u64,
+    pub(super) host_cached: bool,
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        if let Some(d) = &self.owner {
+            // The caller has either never submitted this candidate, proved
+            // the old fence complete, or waited for device teardown.
+            unsafe {
+                if self.mapped != 0 {
+                    d.unmap_memory(self.memory);
+                }
+                d.destroy_buffer(self.buffer, None);
+                d.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+impl Frames {
+    pub(super) unsafe fn bind_descriptor(&self, d: &Device, set: vk::DescriptorSet) {
+        let buffers = [vk::DescriptorBufferInfo::default()
+            .buffer(self.buffer)
+            .range(self.mapped_bytes)];
+        d.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&buffers)],
+            &[],
+        );
+    }
+}
+
+impl Gpu {
+    /// Explicit, synchronous preparation on the owning thread, outside any
+    /// live deadline. Never waits for a pending fence and never shrinks.
+    /// On InFlight call poll_live_completion() later and retry if idle.
+    /// Legacy extents continue working after growth. For larger dimensions
+    /// reserve the precise width/height and maximum number of slots first.
+    pub fn ensure_capacity(
+        &mut self,
+        w: u32,
+        h: u32,
+        slots: u32,
+        grid: Grid,
+    ) -> Result<ReservationPlan> {
+        let decision = capacity::plan_reservation(
+            (w, h),
+            slots,
+            grid,
+            self.adapter.limits,
+            self.objects.frames.mapped_bytes,
+            self.pending.is_pending(),
+        )?;
+        let target = (w, h, slots);
+        if let ReservationPlan::Grow(layout) = decision {
+            // No host slice may be live across this operation. All fallible
+            // work precedes the descriptor update. Drop rolls back the
+            // candidate on allocation, binding, mapping or reset failure.
+            let candidate = unsafe { self.allocate_frames(layout.buffer_bytes) }?;
+            unsafe {
+                self.device.reset_command_pool(
+                    self.objects.commands,
+                    vk::CommandPoolResetFlags::empty(),
+                )?;
+                candidate.bind_descriptor(&self.device, self.objects.set);
+            }
+            let old = std::mem::replace(&mut self.objects.frames, candidate);
+            self.cached_source = None;
+            self.previous = None;
+            self.prepared = Some(target);
+            drop(old);
+        } else if self.prepared != Some(target) {
+            self.cached_source = None;
+            self.previous = None;
+            self.prepared = Some(target);
+        }
+        Ok(decision)
+    }
+
+    /// Descriptor-visible bytes, excluding any allocation-only padding.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.objects.frames.mapped_bytes
+    }
+
+    pub(super) unsafe fn allocate_frames(&self, bytes: u64) -> Result<Frames> {
+        let d = &self.device;
+        let mut next = Frames {
+            owner: Some(Device::clone(d)),
+            mapped_bytes: bytes,
+            ..Default::default()
+        };
+        next.buffer = d.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(bytes)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
+            None,
+        )?;
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        d.get_buffer_memory_requirements2(
+            &vk::BufferMemoryRequirementsInfo2::default().buffer(next.buffer),
+            &mut requirements,
+        );
+        let req = requirements.memory_requirements;
+        next.allocation_bytes = req.size;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
+        let measured = self.adapter.memory_budget_supported;
+        if measured {
+            properties = properties.push_next(&mut budget);
+        }
+        self.instance
+            .0
+            .get_physical_device_memory_properties2(self.physical, &mut properties);
+        let mem = properties.memory_properties;
+        let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let old = &self.objects.frames;
+        let mut eligible = Vec::new();
+        let mut rejected = Vec::new();
+        for i in 0..mem.memory_type_count {
+            let ty = mem.memory_types[i as usize];
+            if req.memory_type_bits & (1 << i) == 0 || !ty.property_flags.contains(flags) {
+                continue;
+            }
+            let heap = ty.heap_index as usize;
+            let limits = capacity::Limits {
+                coherent_heap_size: mem.memory_heaps[heap].size,
+                coherent_budget_remaining: measured
+                    .then(|| budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap])),
+                ..self.adapter.limits
+            };
+            let coexist = if old.heap == heap {
+                old.allocation_bytes
+            } else {
+                0
+            };
+            match capacity::check_peak(req.size, coexist, limits) {
+                Ok(()) => eligible.push((
+                    !ty.property_flags
+                        .contains(vk::MemoryPropertyFlags::HOST_CACHED),
+                    i,
+                    heap,
+                )),
+                Err(e) => rejected.push(format!("heap {heap}: {e}")),
+            }
+        }
+        let (uncached, ty, heap) = eligible.into_iter().min().ok_or_else(|| {
+            format!(
+                "no compatible coherent heap for {} aligned bytes (mask {:#x}): {}",
+                req.size,
+                req.memory_type_bits,
+                rejected.join(", ")
+            )
+        })?;
+        next.heap = heap;
+        next.host_cached = !uncached;
+        let mut allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty);
+        let mut link = vk::MemoryDedicatedAllocateInfo::default().buffer(next.buffer);
+        if dedicated.requires_dedicated_allocation != 0
+            || dedicated.prefers_dedicated_allocation != 0
+        {
+            allocation = allocation.push_next(&mut link);
+        }
+        next.memory = d.allocate_memory(&allocation, None)?;
+        d.bind_buffer_memory(next.buffer, next.memory, 0)?;
+        next.mapped = d
+            .map_memory(next.memory, 0, bytes, vk::MemoryMapFlags::empty())?
+            .expose_provenance();
+        Ok(next)
+    }
+}

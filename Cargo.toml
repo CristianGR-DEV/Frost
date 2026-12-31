@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "frost-layer",
+    "frost-render",
+    "frost-telemetry",
+    "frost-frame-stats",
+    "frost-ui",
+    "frost-demo",
+]
+
+[workspace.metadata.frost]
+full-name = "Frame Rate Optimization & Scaling Toolkit"

@@ -1,0 +1,13 @@
+[package]
+name = "frost-vulkan-scale"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["linked", "std"] }
+
+[dev-dependencies]
+frost-render = { path = ".." }

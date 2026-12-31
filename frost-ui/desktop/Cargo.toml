@@ -1,0 +1,30 @@
+[package]
+name = "frost-desktop"
+description = "Frame Rate Optimization & Scaling Toolkit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+large-output-experimental = ["dep:frost-vulkan-interop", "x11rb/randr"]
+
+[dependencies]
+ab_glyph = "0.2"
+iced_graphics = { version = "=0.14.0", default-features = false, features = ["fira-sans"] }
+frost-vulkan-interop = { path = "../../frost-render/vulkan-interop", optional = true }
+frost-vulkan-demo = { path = "../../frost-render/vulkan-demo" }
+frost-render = { path = "../../frost-render" }
+x11rb = { version = "0.13", features = ["composite", "shape"] }
+frost-ui = { path = ".." }
+frost-telemetry = { path = "../../frost-telemetry" }
+frost-frame-stats = { path = "../../frost-frame-stats" }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "fira-sans"] }
+
+[profile.release]
+opt-level = 2
+strip = true
+debug = false
+lto = false
+

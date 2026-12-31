@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Frost
+Name[es]=Frost
+GenericName=Window interpolation and scaling
+GenericName[es]=Interpolación y escalado de ventanas
+Comment=Scale and generate frames for a focused window
+Comment[es]=Escala y genera fotogramas para la ventana enfocada
+Exec=frost-desktop
+Icon=io.frost.Frost
+Terminal=false
+Categories=Utility;
+Keywords=Scaling;Interpolation;Frame generation;FPS;
+Keywords[es]=Escalado;Interpolación;Fotogramas;FPS;
+StartupNotify=true

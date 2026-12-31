@@ -1,0 +1,232 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0, std430) buffer Frames { uint pixels[]; };
+layout(push_constant) uniform Params { ivec2 size; int radius; int slots; int halo; int epoch; ivec2 phases[3];
+#if defined(FLOW) || defined(CONFIDENCE)
+    int density; int refine;
+#endif
+#ifdef CONFIDENCE
+    int confidenceFlags;
+#endif
+ };
+
+// Two tightly packed RGB8 frames, followed by word-aligned output.
+// A straddling triplet always has a second word within the padded input.
+uint loadRGB(int pixel) {
+    int pos = 3*pixel;
+    int shift = (pos & 3)*8;
+    uint rgb = pixels[pos/4] >> shift;
+    if (shift > 8) rgb |= pixels[pos/4+1] << (32-shift);
+    return rgb & 0xffffffu;
+}
+
+// Separate compile-time variants for the alternating physical RGB8 slots.
+// Logical A/B are always in chronological order inside the estimator.
+#ifdef SWAP_SOURCES
+#define LOAD_A(index,area) loadRGB((area)+(index))
+#define LOAD_B(index,area) loadRGB(index)
+#else
+#define LOAD_A(index,area) loadRGB(index)
+#define LOAD_B(index,area) loadRGB((area)+(index))
+#endif
+
+#ifdef FLOW
+const int strideRGB = 28; // 16 output pixels + up to six taps per side
+shared int filtered[2][784];
+#else
+const int strideRGB = 24;
+shared int light[2][961];
+#endif
+shared uint tile[2][strideRGB*strideRGB];
+shared ivec4 scores[64];
+
+ivec3 readRGB(int frame, ivec2 local) {
+    uint v = tile[frame][local.y*strideRGB+local.x];
+    return ivec3(v, v >> 8, v >> 16) & 255;
+}
+bool inside(ivec2 h) {
+    return all(greaterThanEqual(h, ivec2(0))) && all(lessThanEqual(h, 2*(size-1)));
+}
+// h is relative to the upper left of the cached tile, including the halo.
+ivec3 interpolate(int frame, ivec2 h) {
+    ivec2 a = h/2, b = (h+1)/2;
+    return (readRGB(frame,a) + readRGB(frame,b) +
+            readRGB(frame,ivec2(a.x,b.y)) + readRGB(frame,ivec2(b.x,a.y)) + 2)/4;
+}
+int luma(ivec3 c) { return (77*c.r + 150*c.g + 29*c.b + 128)/256; }
+
+// SAD, sample count, squared distance, row-major candidate index.
+// SAD <= 16320 and count <= 64. Products fit signed 32-bit integers.
+bool better(ivec4 a, ivec4 b) {
+    int diff = a.x*b.y - b.x*a.y;
+    if (diff != 0) return diff < 0;
+    return a.z != b.z ? a.z < b.z : a.w < b.w;
+}
+ivec2 displacement(int i, int span) {
+    return ivec2(i%span, i/span)-radius;
+}
+
+// Coordinates in 1/factor pixels. Round once after both axes.
+// The last tap equals the first at integer positions on the outer edge.
+ivec3 sampleAt(int frame, ivec2 pos, int factor) {
+    ivec2 lo = pos/factor, hi = (pos+factor-1)/factor;
+    ivec2 f = pos%factor;
+    ivec3 top = readRGB(frame,lo)*(factor-f.x) + readRGB(frame,ivec2(hi.x,lo.y))*f.x;
+    ivec3 bottom = readRGB(frame,ivec2(lo.x,hi.y))*(factor-f.x) + readRGB(frame,hi)*f.x;
+    int weight = factor*factor;
+    return (top*(factor-f.y)+bottom*f.y+weight/2)/weight;
+}
+bool inFrame(ivec2 pos, int factor) {
+    return all(greaterThanEqual(pos,ivec2(0))) && all(lessThanEqual(pos,factor*(size-1)));
+}
+
+#ifdef CONFIDENCE
+// Preserve demonstrably stable RGB pixels. A complete unchanged 2x2
+// footprint protects thick UI. Three matching, persistent neighbours and
+// native local contrast also protect thin text/crosshair edges. No HUD mask
+// is inferred outside these footprints and no assumption about screen region
+// is made. Host guarantees an extra one-pixel halo in this variant.
+bool nativePixel(ivec2 p) {
+    return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size));
+}
+uint packedRGB(int frame,ivec2 local) {
+    return tile[frame][local.y*strideRGB+local.x];
+}
+bool persistent(ivec2 p,ivec2 local) {
+    return nativePixel(p) && packedRGB(0,local)==packedRGB(1,local);
+}
+bool stableUi(ivec2 p,ivec2 local) {
+    if (!persistent(p,local)) return false;
+    for (int dy=-1; dy<=1; dy+=2) {
+        ivec2 y=ivec2(0,dy);
+        if (!persistent(p+y,local+y)) continue;
+        for (int dx=-1; dx<=1; dx+=2) {
+            ivec2 x=ivec2(dx,0);
+            if (persistent(p+x,local+x) && persistent(p+x+y,local+x+y)) return true;
+        }
+    }
+    // Two matching neighbours plus the centre form a straight or corner
+    // three-pixel UI line. Require a contrasting adjacent native pixel;
+    // otherwise do not classify smooth coincidental equality as a UI edge.
+    int connected=0;
+    bool edge=false;
+    ivec3 rgb=readRGB(0,local);
+    for (int i=0;i<4;i++) {
+        ivec2 d=i<2 ? ivec2(i==0 ? -1:1,0) : ivec2(0,i==2 ? -1:1);
+        if (!nativePixel(p+d)) continue;
+        if (persistent(p+d,local+d) && packedRGB(0,local+d)==packedRGB(0,local)) connected++;
+        ivec3 diff=abs(readRGB(0,local+d)-rgb);
+        if (any(greaterThanEqual(diff,ivec3(48)))) edge=true;
+    }
+    return connected>=2 && edge;
+}
+#endif
+
+void synthesize(ivec2 p, ivec2 local, ivec2 motion) {
+    int area = size.x*size.y;
+    int base = (6*area+3)/4+p.y*size.x+p.x;
+#ifdef CONFIDENCE
+    bool keepUi=(confidenceFlags&1)!=0 && stableUi(p,local);
+#endif
+    // Reuse a single bilateral search for every temporal position.
+    for (int slot=0; slot<slots; ++slot) {
+        int k = phases[slot].x;
+        int factor = phases[slot].y;
+#ifdef CONFIDENCE
+        if (keepUi) {
+            pixels[base+slot*area] = packedRGB(0,local) | uint((2|epoch)<<24);
+            continue;
+        }
+#endif
+        ivec2 da = -k*motion, db = (factor-k)*motion;
+        bool hasA = inFrame(factor*p+da,factor);
+        bool hasB = inFrame(factor*p+db,factor);
+        ivec3 rgb = readRGB(0,local);
+        int tag = 1;
+        if (hasA) rgb = factor==2 ? interpolate(0,2*local+da) : sampleAt(0,factor*local+da,factor);
+        if (hasB) {
+            ivec3 q = factor==2 ? interpolate(1,2*local+db) : sampleAt(1,factor*local+db,factor);
+            if (hasA) {
+                if (all(lessThanEqual(abs(rgb-q),ivec3(40)))) tag=2;
+#ifdef CONFIDENCE
+                // Inconsistent warped samples commonly mark an occlusion.
+                // Prefer a nearer unwarped original rather than averaging
+                // unrelated surfaces; leave tag unreliable for batch skip.
+                if (tag==1 && (confidenceFlags&2)!=0) {
+                    rgb=readRGB(2*k<=factor ? 0:1,local);
+                } else
+#endif
+                rgb = (rgb*(factor-k)+q*k+factor/2)/factor;
+            } else rgb=q;
+        }
+        pixels[base+slot*area] = uint(rgb.r | rgb.g<<8 | rgb.b<<16 | (tag|epoch)<<24);
+    }
+}
+
+#ifdef FLOW
+#include "flow.glsl"
+#else
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    ivec2 start = 8*ivec2(gl_WorkGroupID.xy);
+    ivec2 extent = min(size-start, ivec2(8));
+    int area = size.x*size.y;
+    int side = 8+2*halo;
+    for (int i=lane; i<side*side; i+=64) {
+        ivec2 local = ivec2(i%side,i/side);
+        ivec2 src = clamp(start+local-halo,ivec2(0),size-1);
+        int index = src.y*size.x+src.x;
+        int slot = local.y*strideRGB+local.x;
+        tile[0][slot] = LOAD_A(index,area);
+        tile[1][slot] = LOAD_B(index,area);
+    }
+    barrier();
+
+    // Round interpolated RGB before computing luma, exactly as on the CPU.
+    int pitch = 15+2*radius;
+    for (int i=lane; i<pitch*pitch; i+=64) {
+        ivec2 h = ivec2(i%pitch,i/pitch)-radius;
+        bool valid = inside(2*start+h);
+        light[0][i] = valid ? luma(interpolate(0,h+2*halo)) : -1;
+        light[1][i] = valid ? luma(interpolate(1,h+2*halo)) : -1;
+    }
+    barrier();
+
+    // One candidate per lane at radius 3. Larger small-fixture searches
+    // assign additional candidates in strides of 64 before the reduction.
+    int span = 2*radius+1;
+    ivec4 best = ivec4(65536,1,999,0);
+    for (int i=lane; i<span*span; i+=64) {
+        ivec2 d = displacement(i,span);
+        int delta = d.y*pitch+d.x;
+        int sum=0, count=0;
+        for (int y=0; y<extent.y; ++y) {
+            int row = (2*y+radius)*pitch+radius;
+            for (int x=0; x<extent.x; ++x) {
+                int a = light[0][row+2*x-delta];
+                int b = light[1][row+2*x+delta];
+                bool ok = min(a,b)>=0;
+                sum += ok ? abs(a-b) : 0;
+                count += int(ok);
+            }
+        }
+        ivec4 score = ivec4(sum,count,d.x*d.x+d.y*d.y,i);
+        if (2*count>=extent.x*extent.y && better(score,best)) best=score;
+    }
+    scores[lane] = best;
+    barrier();
+    for (int stride=32; stride>0; stride/=2) {
+        if (lane<stride) {
+            ivec4 other = scores[lane+stride];
+            if (better(other,scores[lane])) scores[lane]=other;
+        }
+        barrier();
+    }
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p,size))) return;
+    ivec2 motion = displacement(scores[0].w,span);
+    ivec2 local = p-start+halo;
+    synthesize(p, local, motion);
+}
+#endif

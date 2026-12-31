@@ -1,0 +1,3477 @@
+//! X11-only, focused at expiry, fixed EWMH client. Never read pixels from the root,
+//! a frame window, another client or the composited desktop.
+#[cfg(feature = "large-output-experimental")]
+use crate::live::optical_capacity::open as open_optical;
+use crate::{
+    hud,
+    live::{
+        diagnostics::{Diagnostics, Pacer, Stage},
+        rolling_session::Tracker,
+        CaptureHealth, GenerationMode, GenerationOptions, GenerationPolicy, Stats,
+    },
+    scale::{Plan, Scaler},
+    Resolution,
+};
+use frost_frame_stats::{
+    cadence::{temporal::Source, Planner, Slot},
+    rolling::{
+        reference::{Calibration, Evidence},
+        DropStage,
+    },
+    Kind, SubmissionId,
+};
+use frost_render::Outcome;
+#[cfg(not(feature = "large-output-experimental"))]
+use frost_vulkan_demo::gpu::run as open_optical;
+use frost_vulkan_demo::{
+    gpu,
+    live_budget::{
+        BudgetInputs, CostEstimate, DeliveryEvidence, DeliveryMetric, DeliveryRate,
+        LiveBudgetConfig, LiveBudgetPolicy, LiveBudgetRequest,
+    },
+};
+use std::collections::VecDeque;
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+#[cfg(feature = "large-output-experimental")]
+use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        composite::{ConnectionExt as _, Redirect},
+        shape::{ConnectionExt as _, SK, SO},
+        xproto::*,
+        Event,
+    },
+    rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+x11rb::atom_manager! { Atoms: Cookies{
+    _NET_CLIENT_LIST, _NET_ACTIVE_WINDOW, _NET_WM_NAME, UTF8_STRING,
+    _NET_WM_PID,_NET_WM_STATE,_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER,
+    _NET_WM_WINDOW_TYPE,_NET_WM_WINDOW_TYPE_NORMAL,_NET_WM_WINDOW_TYPE_TOOLTIP,WM_TRANSIENT_FOR,
+}}
+use std::sync::mpsc;
+
+// The GUI may be busy rendering when the countdown expires. Only this
+// one-shot worker samples the target. Dropping it cancels without capturing.
+pub struct Deadline {
+    _cancel: mpsc::Sender<()>,
+    result: mpsc::Receiver<std::result::Result<Target, String>>,
+}
+impl Deadline {
+    pub fn new(end: Instant) -> Self {
+        let (cancel, timer) = mpsc::channel();
+        let (send, result) = mpsc::channel();
+        thread::spawn(move || {
+            let expired = |at: Instant| {
+                matches!(
+                    timer.recv_timeout(at.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                )
+            };
+            if !expired(end - Duration::from_millis(200)) {
+                return;
+            }
+            let display = Display::connect();
+            if !expired(end) {
+                return;
+            }
+            if end.elapsed() > Duration::from_millis(50) {
+                let _ = send.send(Err("Detección tardía. Vuelve a iniciar.".into()));
+                return;
+            }
+            let target = display.and_then(Target::focused).map_err(|e| e.to_string());
+            let _ = send.send(target);
+        });
+        Self {
+            _cancel: cancel,
+            result,
+        }
+    }
+    pub fn poll(&self) -> Option<std::result::Result<Target, String>> {
+        match self.result.try_recv() {
+            Ok(v) => Some(v),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err("Falló la detección de ventana".into())),
+        }
+    }
+}
+struct Display {
+    c: RustConnection,
+    root: Window,
+    a: Atoms,
+    screen: usize,
+}
+impl Display {
+    fn connect() -> Result<Self> {
+        let (c, screen) = x11rb::connect(None)?;
+        let root = c.setup().roots[screen].root;
+        let a = Atoms::new(&c)?.reply()?;
+        Ok(Self { c, root, a, screen })
+    }
+    fn windows(&self, property: Atom) -> Result<Vec<Window>> {
+        let r = self
+            .c
+            .get_property(false, self.root, property, AtomEnum::WINDOW, 0, 4096)?
+            .reply()?;
+        Ok(r.value32().map(|it| it.collect()).unwrap_or_default())
+    }
+    fn identify(&self, id: Window) -> Result<()> {
+        if id == self.root || id == 0 {
+            return Err("No es una ventana".into());
+        }
+        let pid = self
+            .c
+            .get_property(false, id, self.a._NET_WM_PID, AtomEnum::CARDINAL, 0, 1)?
+            .reply()?
+            .value32()
+            .and_then(|mut p| p.next())
+            .unwrap_or(0);
+        let mut bytes = self
+            .c
+            .get_property(false, id, self.a._NET_WM_NAME, self.a.UTF8_STRING, 0, 256)?
+            .reply()?
+            .value;
+        if bytes.is_empty() {
+            bytes = self
+                .c
+                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)?
+                .reply()?
+                .value;
+        }
+        let title = String::from_utf8_lossy(&bytes).replace(char::is_control, " ");
+        if pid == std::process::id()
+            || title.trim().is_empty()
+            || title.starts_with("Frost ·")
+            || title.starts_with("Frost -")
+        {
+            return Err("Ventana no seleccionable".into());
+        }
+        let kind = self
+            .c
+            .get_property(false, id, self.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 0, 1)?
+            .reply()?;
+        if kind
+            .value32()
+            .and_then(|mut v| v.next())
+            .is_some_and(|t| t != self.a._NET_WM_WINDOW_TYPE_NORMAL)
+        {
+            return Err("Activa una ventana normal X11 o XWayland".into());
+        }
+        Ok(())
+    }
+}
+
+// ICCCM WM_CLASS: exactly instance and class, each NUL-terminated. Avoid
+// normalization/substring matching. A malformed property supplies no hint.
+fn exact_class(raw: &[u8]) -> Option<String> {
+    let mut fields = raw.strip_suffix(&[0])?.split(|&b| b == 0);
+    let instance = std::str::from_utf8(fields.next()?).ok()?;
+    let class = std::str::from_utf8(fields.next()?).ok()?;
+    if instance.is_empty()
+        || class.is_empty()
+        || fields.next().is_some()
+        || instance.contains(char::is_control)
+        || class.contains(char::is_control)
+    {
+        return None;
+    }
+    Some(class.to_owned())
+}
+
+pub struct Target {
+    dead: std::cell::Cell<bool>,
+    invalidated: std::cell::Cell<bool>,
+    d: Display,
+    id: Window,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: i16,
+    y: i16,
+    size: Resolution,
+}
+
+impl Target {
+    fn focused(d: Display) -> Result<Self> {
+        let active = d.windows(d.a._NET_ACTIVE_WINDOW)?;
+        let &[id] = active.as_slice() else {
+            return Err("Sin ventana activa X11 o XWayland".into());
+        };
+        if id <= 1 || id == d.root || !d.windows(d.a._NET_CLIENT_LIST)?.contains(&id) {
+            return Err("Activa una ventana X11 o XWayland antes de llegar a cero".into());
+        }
+        // StructureNotify belongs only to our own connection. Destruction
+        // invalidates this binding permanently, even if X reuses the number.
+        d.c.change_window_attributes(
+            id,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE),
+        )?
+        .check()?;
+        d.identify(id)?;
+        let screen = &d.c.setup().roots[d.screen];
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .flat_map(|depth| depth.visuals.iter())
+            .find(|v| v.visual_id == screen.root_visual)
+            .ok_or("Visual ausente")?;
+        if screen.root_depth != 24
+            || d.c.setup().image_byte_order != ImageOrder::LSB_FIRST
+            || (visual.red_mask, visual.green_mask, visual.blue_mask) != (0xff0000, 0xff00, 0xff)
+            || !d
+                .c
+                .setup()
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == 24 && f.bits_per_pixel == 32)
+        {
+            return Err("Se necesita X11 BGRX de 24 bits".into());
+        }
+        let version = d.c.shape_query_version()?.reply()?;
+        if (version.major_version, version.minor_version) < (1, 1) {
+            return Err("XShape sin región de entrada".into());
+        }
+        d.c.composite_query_version(0, 4)?.reply()?;
+        #[cfg(feature = "large-output-experimental")]
+        {
+            // RandR topology changes invalidate a surface before any remap.
+            d.c.randr_query_version(1, 5)?.reply()?;
+            d.c.randr_select_input(
+                d.root,
+                NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
+            )?
+            .check()?;
+        }
+        let target = Self {
+            d,
+            id,
+            dead: std::cell::Cell::new(false),
+            invalidated: std::cell::Cell::new(false),
+        };
+        if target.rect(None)?.is_none() || !target.events()? {
+            return Err("Ventana sin foco, tapada o demasiado pequeña (160 × 90 mínimo)".into());
+        }
+        Ok(target)
+    }
+    /// Read exact profile hints only for the already bound, still-focused
+    /// target. These client properties are advisory, not authentication and
+    /// never grant capture permission. No scanning other windows or paths.
+    pub fn identity(&self) -> Option<(Option<std::path::PathBuf>, Option<String>)> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let valid = || {
+            self.events().ok() == Some(true)
+                && !self.invalidated.get()
+                && self.rect(None).ok().flatten().is_some()
+        };
+        if !valid() {
+            return None;
+        }
+        let class = self
+            .d
+            .c
+            .get_property(false, self.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|property| {
+                if property.format == 8 && property.bytes_after == 0 {
+                    exact_class(&property.value)
+                } else {
+                    None
+                }
+            });
+        let pid = || {
+            self.d
+                .c
+                .get_property(
+                    false,
+                    self.id,
+                    self.d.a._NET_WM_PID,
+                    AtomEnum::CARDINAL,
+                    0,
+                    1,
+                )
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .and_then(|property| {
+                    if property.bytes_after != 0 || property.format != 32 {
+                        return None;
+                    }
+                    let mut values = property.value32()?;
+                    let pid = values.next()?;
+                    (pid > 1 && pid != std::process::id() && values.next().is_none()).then_some(pid)
+                })
+        };
+        let exe = pid().and_then(|id| {
+            let proc = std::path::PathBuf::from(format!("/proc/{id}"));
+            // Client PID is an advisory property. Restrict its executable hint
+            // to same-owner, live procfs entries; path is never executed/opened.
+            if fs::metadata(&proc).ok()?.uid() != fs::metadata("/proc/self").ok()?.uid() {
+                return None;
+            }
+            let path = fs::read_link(proc.join("exe")).ok()?;
+            (path.is_absolute()
+                && !path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+                && pid() == Some(id))
+            .then_some(path)
+        });
+        valid().then_some((exe, class))
+    }
+
+    fn events(&self) -> Result<bool> {
+        if self.dead.get() {
+            return Ok(false);
+        }
+        while let Some(event) = self.d.c.poll_for_event()? {
+            match event {
+                Event::DestroyNotify(e) if e.window == self.id => {
+                    self.dead.set(true);
+                    return Ok(false);
+                }
+                Event::ConfigureNotify(e) if e.window == self.id => self.invalidated.set(true),
+                Event::UnmapNotify(e) if e.window == self.id => self.invalidated.set(true),
+                Event::FocusOut(e) if e.event == self.id => self.invalidated.set(true),
+                #[cfg(feature = "large-output-experimental")]
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    self.invalidated.set(true)
+                }
+                Event::Error(e) => return Err(format!("X11: {:?}", e.error_kind).into()),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+    #[cfg(feature = "large-output-experimental")]
+    fn monitor_extent(&self, rect: Rect) -> Result<Resolution> {
+        let reply = self.d.c.randr_get_monitors(self.d.root, true)?.reply()?;
+        let contains = |m: &x11rb::protocol::randr::MonitorInfo| {
+            let (x, y) = (i32::from(rect.x), i32::from(rect.y));
+            x >= i32::from(m.x)
+                && y >= i32::from(m.y)
+                && x + i32::from(rect.size.width) <= i32::from(m.x) + i32::from(m.width)
+                && y + i32::from(rect.size.height) <= i32::from(m.y) + i32::from(m.height)
+        };
+        let m = reply
+            .monitors
+            .iter()
+            .filter(|m| contains(m))
+            .min_by_key(|m| u32::from(m.width) * u32::from(m.height))
+            .ok_or("La ventana debe caber entera en un monitor activo; no se recorta ni estira")?;
+        Ok(Resolution {
+            width: m.width,
+            height: m.height,
+        })
+    }
+    #[cfg(feature = "large-output-experimental")]
+    fn validate_geometry(&self, rect: Rect, plan: Plan, fg: bool) -> Result<Plan> {
+        let monitor = self.monitor_extent(rect)?;
+        let mem = std::fs::read_to_string("/proc/meminfo")?;
+        let available = mem
+            .lines()
+            .find(|line| line.starts_with("MemAvailable:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|kb| kb.parse::<u64>().ok())
+            .and_then(|kb| kb.checked_mul(1024))
+            .ok_or("No se pudo determinar presupuesto de memoria disponible")?;
+        let actual = plan.resolve_window(rect.size)?;
+        actual.validate_transport(monitor, fg, available / 8)?;
+        Ok(actual)
+    }
+
+    fn rect(&self, layer: Option<Window>) -> Result<Option<Rect>> {
+        let d = &self.d;
+        if d.windows(d.a._NET_ACTIVE_WINDOW)? != [self.id] {
+            return Ok(None);
+        }
+        let mut focus = d.c.get_input_focus()?.reply()?.focus;
+        for _ in 0..16 {
+            if focus == self.id {
+                break;
+            }
+            if focus <= 1 || focus == d.root {
+                return Ok(None);
+            }
+            focus = d.c.query_tree(focus)?.reply()?.parent;
+        }
+        if focus != self.id {
+            return Ok(None);
+        }
+        let attr = d.c.get_window_attributes(self.id)?.reply()?;
+        if attr.map_state != MapState::VIEWABLE || attr.override_redirect {
+            return Ok(None);
+        }
+        let g = d.c.get_geometry(self.id)?.reply()?;
+        if g.border_width != 0 || !matches!(g.depth, 24 | 32) || g.root != d.root {
+            return Err("Formato de ventana X11 incompatible".into());
+        }
+        #[cfg(not(feature = "large-output-experimental"))]
+        if g.width > Scaler::CLIENT_LIMIT.width || g.height > Scaler::CLIENT_LIMIT.height {
+            return Err(format!(
+                "Ventana {} × {} supera el límite actual de salida {}",
+                g.width,
+                g.height,
+                Scaler::CLIENT_LIMIT
+            )
+            .into());
+        }
+        if g.width < 160 || g.height < 90 {
+            return Ok(None);
+        }
+        if d.c.shape_query_extents(self.id)?.reply()?.bounding_shaped {
+            return Ok(None);
+        }
+        let pos = d.c.translate_coordinates(self.id, d.root, 0, 0)?.reply()?;
+        if !pos.same_screen {
+            return Ok(None);
+        }
+        // Walk from the client through any WM frame. Refuse to cover an
+        // overlapping X11 popup even when it does not take input focus.
+        let mut frame = self.id;
+        for _ in 0..16 {
+            let parent = d.c.query_tree(frame)?.reply()?.parent;
+            if parent == d.root {
+                break;
+            }
+            frame = parent;
+        }
+        let stack = d.c.query_tree(d.root)?.reply()?.children;
+        let Some(index) = stack.iter().position(|&w| w == frame) else {
+            return Ok(None);
+        };
+        for &w in &stack[index + 1..] {
+            if Some(w) == layer {
+                continue;
+            }
+            let Ok(a) = d.c.get_window_attributes(w)?.reply() else {
+                return Ok(None);
+            };
+            if a.class == WindowClass::INPUT_ONLY || a.map_state != MapState::VIEWABLE {
+                continue;
+            }
+            let Ok(other) = d.c.get_geometry(w)?.reply() else {
+                return Ok(None);
+            };
+            let overlaps = |x: i16, width: u16, y: i16, length: u16| {
+                i32::from(x) < i32::from(y) + i32::from(length) + 2 * i32::from(other.border_width)
+                    && i32::from(y) < i32::from(x) + i32::from(width)
+            };
+            if overlaps(pos.dst_x, g.width, other.x, other.width)
+                && overlaps(pos.dst_y, g.height, other.y, other.height)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Rect {
+            x: pos.dst_x,
+            y: pos.dst_y,
+            size: Resolution {
+                width: g.width,
+                height: g.height,
+            },
+        }))
+    }
+}
+
+// XPresent (notably fullscreen XWayland/GLX) can replace a redirected
+// pixmap when a client flips. A named handle from startup can freeze forever.
+// Each capture owns its current named handle only through GetImage.
+struct NamedPixmap<'a> {
+    connection: &'a RustConnection,
+    id: Pixmap,
+}
+impl<'a> NamedPixmap<'a> {
+    fn current(connection: &'a RustConnection, client: Window) -> Result<Self> {
+        let id = connection.generate_id()?;
+        connection
+            .composite_name_window_pixmap(client, id)?
+            .check()?;
+        Ok(Self { connection, id })
+    }
+}
+impl Drop for NamedPixmap<'_> {
+    fn drop(&mut self) {
+        if let Ok(cookie) = self.connection.free_pixmap(self.id) {
+            cookie.ignore_error();
+        }
+        let _ = self.connection.flush();
+    }
+}
+
+const STALE_LIMIT: Duration = Duration::from_millis(200);
+struct WatchState {
+    active: AtomicBool,
+    stop: AtomicBool,
+    tripped: AtomicBool,
+    pulse: AtomicU64,
+}
+struct Watchdog {
+    state: Arc<WatchState>,
+    start: Instant,
+    worker: Option<thread::JoinHandle<()>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+impl Watchdog {
+    fn new(
+        window: Window,
+        shared: Option<Arc<Mutex<Stats>>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        // Independent X11 connection can expose the source even if the capture
+        // worker is blocked in readback, scaling or GPU fence. Only owns the
+        // ID of this Frost-created overlay, never the source or another window.
+        let (connection, _) = x11rb::connect(None)?;
+        let state = Arc::new(WatchState {
+            active: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            tripped: AtomicBool::new(false),
+            pulse: AtomicU64::new(0),
+        });
+        let start = Instant::now();
+        let guard = state.clone();
+        let stopping = cancel.clone();
+        let worker = thread::spawn(move || {
+            while !guard.stop.load(Relaxed) {
+                let elapsed = start.elapsed().as_millis() as u64;
+                let stopping = stopping.as_ref().is_some_and(|stop| stop.load(Relaxed));
+                if stopping
+                    || (guard.active.load(Relaxed)
+                        && elapsed.saturating_sub(guard.pulse.load(Relaxed))
+                            >= STALE_LIMIT.as_millis() as u64)
+                {
+                    let first = !guard.tripped.swap(true, Relaxed);
+                    guard.active.store(false, Relaxed);
+                    if first {
+                        if let Some(shared) = &shared {
+                            if let Ok(mut stats) = shared.lock() {
+                                stats.health = if stopping {
+                                    CaptureHealth::HiddenTarget
+                                } else {
+                                    CaptureHealth::UnchangedPassthrough
+                                };
+                                stats.output = None;
+                                stats.processing = None;
+                                stats.capture_size = None;
+                                stats.effective_filter = None;
+                                stats.rolling = None;
+                            }
+                        }
+                    }
+                }
+                // The old surface is permanently invalid once tripped. Repeat
+                // unmap while it still exists; this also handles a late map
+                // request that was already queued on the owner connection.
+                if guard.tripped.load(Relaxed) {
+                    if let Ok(cookie) = connection.unmap_window(window) {
+                        cookie.ignore_error();
+                        let _ = connection.flush();
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Ok(Self {
+            state,
+            start,
+            worker: Some(worker),
+            cancel,
+        })
+    }
+    fn touch(&self) {
+        self.state
+            .pulse
+            .store(self.start.elapsed().as_millis() as u64, Relaxed);
+    }
+    fn arm(&self) {
+        self.touch();
+        self.state.active.store(true, Relaxed);
+    }
+    fn tripped(&self) -> bool {
+        self.state.tripped.load(Relaxed)
+            || self.cancel.as_ref().is_some_and(|stop| stop.load(Relaxed))
+    }
+    fn ready(&self) {
+        self.state.active.store(false, Relaxed);
+        self.touch();
+    }
+}
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.state.active.store(false, Relaxed);
+        self.state.stop.store(true, Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+mod hud_delta;
+use hud_delta::Repaint;
+
+struct Surface<'a> {
+    target: &'a Target,
+    rect: Rect,
+    window: Window,
+    watch: Option<Watchdog>,
+    health: CaptureHealth,
+    warmup: Option<Instant>,
+    buffer: Pixmap,
+    gc: Gcontext,
+    scaler: Scaler,
+    sample_x: Vec<usize>,
+    upload: Vec<u8>,
+    hud_cache: hud_delta::Cache,
+    mapped: bool,
+}
+impl Drop for Surface<'_> {
+    fn drop(&mut self) {
+        // Stop/join watchdog before destroying or potentially reusing its ID.
+        self.watch.take();
+        let c = &self.target.d.c;
+        let _ = c.destroy_window(self.window);
+        let _ = c.free_gc(self.gc);
+        let _ = c.free_pixmap(self.buffer);
+        let _ = c.flush();
+        let metrics = &self.hud_cache.stats;
+        if metrics.attempts != 0 || metrics.save_on_video_ns != 0 {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "FROST_HUD {metrics:?}");
+        }
+    }
+}
+impl<'a> Surface<'a> {
+    fn new(
+        target: &'a Target,
+        rect: Rect,
+        plan: Plan,
+        require_motion: bool,
+        shared: Option<Arc<Mutex<Stats>>>,
+        cancel: Option<Arc<AtomicBool>>,
+        fg: bool,
+    ) -> Result<Option<Self>> {
+        let d = &target.d;
+        let c = &d.c;
+        let a = &d.a;
+        let size = rect.size;
+        {
+            let source = NamedPixmap::current(c, target.id)?;
+            let g = c.get_geometry(source.id)?.reply()?;
+            if (g.width, g.height) != (size.width, size.height) {
+                return Ok(None);
+            }
+        }
+        // Validate processing and output dimensions/filters before allocating
+        // overlay X resources. Unsupported modes leave the game visible.
+        #[cfg(feature = "large-output-experimental")]
+        let resolved = target.validate_geometry(rect, plan, fg)?;
+        #[cfg(not(feature = "large-output-experimental"))]
+        let resolved = {
+            let _ = fg;
+            plan.resolve_window(size)?
+        };
+        let scaler = Scaler::attached(resolved)?;
+        let window = c.generate_id()?;
+        let buffer = c.generate_id()?;
+        let gc = c.generate_id()?;
+        c.create_window(
+            24,
+            window,
+            d.root,
+            rect.x,
+            rect.y,
+            size.width,
+            size.height,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            c.setup().roots[d.screen].root_visual,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0),
+        )?
+        .check()?;
+        // Never map until input transparency has been acknowledged.
+        c.shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        )?
+        .check()?;
+        if !c
+            .shape_get_rectangles(window, SK::INPUT)?
+            .reply()?
+            .rectangles
+            .is_empty()
+        {
+            return Err("Entrada X11 no transparente".into());
+        }
+        c.change_property32(
+            PropMode::REPLACE,
+            window,
+            a.WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[target.id],
+        )?
+        .check()?;
+        c.change_property32(
+            PropMode::REPLACE,
+            window,
+            a._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[a._NET_WM_WINDOW_TYPE_TOOLTIP],
+        )?
+        .check()?;
+        c.change_property32(
+            PropMode::REPLACE,
+            window,
+            a._NET_WM_STATE,
+            AtomEnum::ATOM,
+            &[a._NET_WM_STATE_SKIP_TASKBAR, a._NET_WM_STATE_SKIP_PAGER],
+        )?
+        .check()?;
+        c.create_pixmap(24, buffer, window, size.width, size.height)?
+            .check()?;
+        c.create_gc(gc, window, &CreateGCAux::new().graphics_exposures(0))?
+            .check()?;
+        Ok(Some(Self {
+            target,
+            rect,
+            window,
+            watch: Some(Watchdog::new(window, shared, cancel)?),
+            health: if require_motion {
+                CaptureHealth::Reacquiring
+            } else {
+                CaptureHealth::Waiting
+            },
+            warmup: None,
+            buffer,
+            gc,
+            sample_x: (0..usize::from(scaler.plan.input.width))
+                .map(|x| {
+                    4 * ((2 * x + 1) * usize::from(size.width)
+                        / (2 * usize::from(scaler.plan.input.width)))
+                })
+                .collect(),
+            scaler,
+            upload: vec![0; 4 * size.pixels()],
+            hud_cache: hud_delta::Cache::new(hud_delta::allowed(target, rect, resolved, fg)),
+            mapped: false,
+        }))
+    }
+    #[cfg(test)]
+    fn read(&self) -> Result<Vec<u8>> {
+        let mut rgb = Vec::new();
+        self.read_changed(None, &mut rgb, None)?;
+        Ok(rgb)
+    }
+    fn read_changed(
+        &self,
+        previous: Option<&[u8]>,
+        rgb: &mut Vec<u8>,
+        mut diag: Option<&mut Diagnostics>,
+    ) -> Result<bool> {
+        let started = diag.as_ref().and_then(|d| d.begin());
+        let size = self.rect.size;
+        let c = &self.target.d.c;
+        let source = NamedPixmap::current(c, self.target.id)?;
+        let geometry = c.get_geometry(source.id)?.reply()?;
+        if (geometry.width, geometry.height) != (size.width, size.height)
+            || !matches!(geometry.depth, 24 | 32)
+        {
+            return Err("La ventana cambió de tamaño al capturar; vuelve a iniciar".into());
+        }
+        let read_started = diag.as_ref().and_then(|d| d.begin());
+        let raw = c
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                source.id,
+                0,
+                0,
+                size.width,
+                size.height,
+                u32::MAX,
+            )?
+            .reply()?
+            .data;
+        if let Some(d) = diag.as_deref_mut() {
+            d.stage(Stage::Readback, read_started);
+        }
+        if raw.len() != size.pixels() * 4 {
+            return Err("Captura X11 incompleta".into());
+        }
+        let convert_started = diag.as_ref().and_then(|d| d.begin());
+        let changed = decode_rgb_if_changed(
+            &raw,
+            size,
+            self.scaler.plan.input,
+            &self.sample_x,
+            previous,
+            rgb,
+        );
+        if let Some(d) = diag.as_deref_mut() {
+            d.stage(Stage::Convert, convert_started);
+            d.stage(Stage::Capture, started);
+        }
+        Ok(changed)
+    }
+    fn watch_tripped(&self) -> bool {
+        self.watch.as_ref().is_some_and(Watchdog::tripped)
+    }
+    fn observe_source(&mut self, changed: bool) -> Result<bool> {
+        if self.watch_tripped() {
+            self.target.d.c.unmap_window(self.window)?.check()?;
+            self.mapped = false;
+            self.health = CaptureHealth::UnchangedPassthrough;
+            return Ok(false);
+        }
+        if self.health == CaptureHealth::Reacquiring {
+            if !changed {
+                return Ok(false);
+            }
+            let now = Instant::now();
+            if self
+                .warmup
+                .is_some_and(|last| now.duration_since(last) <= STALE_LIMIT)
+            {
+                self.watch.as_ref().unwrap().ready();
+                self.health = CaptureHealth::Waiting;
+                self.warmup = None;
+            } else {
+                self.warmup = Some(now);
+                return Ok(false);
+            }
+        }
+        if changed {
+            self.watch.as_ref().unwrap().touch();
+        }
+        Ok(true)
+    }
+    #[cfg(test)]
+    fn show(&mut self, rgb: &[u8], panel: Option<&hud::Panel>) -> Result<bool> {
+        self.show_measured(rgb, panel, None)
+    }
+    fn show_measured(
+        &mut self,
+        rgb: &[u8],
+        panel: Option<&hud::Panel>,
+        mut diag: Option<&mut Diagnostics>,
+    ) -> Result<bool> {
+        let c = &self.target.d.c;
+        let size = self.rect.size;
+        if self.watch_tripped()
+            || self.target.rect(Some(self.window))? != Some(self.rect)
+            || !self.target.events()?
+            || self.target.invalidated.get()
+        {
+            return Ok(false);
+        }
+        let scale_started = diag.as_ref().and_then(|d| d.begin());
+        self.hud_cache.commit(false);
+        self.scaler.write(rgb, &mut self.upload)?;
+        let next = panel.and_then(|p| p.paint_bounds(size));
+        let saving = next.and_then(|_| diag.as_ref().and_then(|d| d.begin()));
+        let saved = self.hud_cache.save_video(size, &self.upload, next);
+        let overhead = saving.map(|t| t.elapsed()).unwrap_or_default();
+        if let Some(panel) = panel {
+            panel.paint(size, &mut self.upload)
+        }
+        if let (Some(d), Some(start)) = (diag.as_deref_mut(), scale_started) {
+            d.record(Stage::Scale, start.elapsed().saturating_sub(overhead));
+            let m = &mut self.hud_cache.stats;
+            m.save_on_video_ns = m.save_on_video_ns.saturating_add(
+                u64::try_from(overhead.as_nanos()).unwrap_or(u64::MAX));
+        }
+        let upload_started = diag.as_ref().and_then(|d| d.begin());
+        if saved {
+            if !self.checked_frame()? {
+                return Ok(false);
+            }
+        } else {
+            crate::windows::upload(c, self.buffer, self.gc, size, &self.upload)?;
+        }
+        if let Some(d) = diag.as_deref_mut() {
+            d.stage(Stage::Upload, upload_started);
+        }
+        if self.watch_tripped()
+            || self.target.rect(Some(self.window))? != Some(self.rect)
+            || !self.target.events()?
+            || self.target.invalidated.get()
+        {
+            return Ok(false);
+        }
+        let present_started = diag.as_ref().and_then(|d| d.begin());
+        if !self.mapped {
+            c.change_window_attributes(
+                self.window,
+                &ChangeWindowAttributesAux::new().background_pixmap(self.buffer),
+            )?
+            .check()?;
+            self.watch.as_ref().unwrap().arm();
+            c.map_window(self.window)?.check()?;
+            self.mapped = true;
+        }
+        if self.watch_tripped() {
+            return Ok(false);
+        }
+        c.copy_area(
+            self.buffer,
+            self.window,
+            self.gc,
+            0,
+            0,
+            0,
+            0,
+            size.width,
+            size.height,
+        )?
+        .check()?;
+        if let Some(d) = diag.as_deref_mut() {
+            d.stage(Stage::Present, present_started);
+        }
+        #[cfg(test)]
+        if tests::record_copy() {
+            // Read only our own overlay. Compare RGB, ignoring X11 padding.
+            let check = c
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.window,
+                    0,
+                    0,
+                    size.width,
+                    size.height,
+                    u32::MAX,
+                )?
+                .reply()?
+                .data;
+            assert_eq!(check.len(), self.upload.len());
+            assert!(check
+                .chunks_exact(4)
+                .zip(self.upload.chunks_exact(4))
+                .all(|(a, b)| a[..3] == b[..3]));
+        }
+        if self.watch_tripped() { return Ok(false); }
+        self.hud_cache.commit(saved);
+        self.health = CaptureHealth::Live;
+        Ok(true)
+    }
+}
+
+impl Target {
+    #[cfg(feature = "large-output-experimental")]
+    fn prepare_optical(
+        &self,
+        rect: Rect,
+        plan: Plan,
+        mode: GenerationMode,
+        device: &mut gpu::Gpu,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        let resolved = self.validate_geometry(rect, plan, true)?;
+        if stop.load(Relaxed)
+            || !crate::live::optical_capacity::prepare(device, rect.size, resolved, mode)?
+        {
+            return Ok(false);
+        }
+        // Allocation may have outlived focus, topology or the target itself.
+        Ok(!stop.load(Relaxed)
+            && self.events()?
+            && !self.invalidated.get()
+            && self.rect(None)? == Some(rect))
+    }
+
+    pub fn run(
+        self,
+        stop: &Arc<AtomicBool>,
+        stats: &Arc<Mutex<Stats>>,
+        hud: &hud::Overlay,
+        plan: Plan,
+        fg: bool,
+    ) -> std::result::Result<(), String> {
+        #[cfg(feature = "large-output-experimental")]
+        if fg {
+            let rect = self
+                .rect(None)
+                .map_err(|e| e.to_string())?
+                .ok_or("Ventana no disponible")?;
+            self.validate_geometry(rect, plan, fg)
+                .map_err(|e| e.to_string())?;
+        }
+        let result = if fg {
+            #[cfg(test)]
+            if std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
+                return self
+                    .play(stop, stats, hud, plan, true, None, None)
+                    .map_err(|e| e.to_string());
+            }
+            {
+                open_optical(|device| {
+                    device.set_live();
+                    self.play(stop, stats, hud, plan, true, Some(device), None)
+                })
+            }
+        } else {
+            self.play(stop, stats, hud, plan, false, None, None)
+        };
+        result.map_err(|e| e.to_string())
+    }
+    pub fn run_with(
+        self,
+        stop: &Arc<AtomicBool>,
+        stats: &Arc<Mutex<Stats>>,
+        hud: &hud::Overlay,
+        plan: Plan,
+        options: GenerationOptions,
+    ) -> std::result::Result<(), String> {
+        if options.mode == GenerationMode::Off {
+            return self.run(stop, stats, hud, plan, false);
+        }
+        #[cfg(feature = "large-output-experimental")]
+        {
+            let rect = self
+                .rect(None)
+                .map_err(|e| e.to_string())?
+                .ok_or("Ventana no disponible")?;
+            self.validate_geometry(rect, plan, true)
+                .map_err(|e| e.to_string())?;
+        }
+        if options.mode == GenerationMode::X2 && options.policy == GenerationPolicy::MaximizeCopies
+        {
+            #[cfg(test)]
+            if std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
+                return self
+                    .play(stop, stats, hud, plan, true, None, Some(options))
+                    .map_err(|e| e.to_string());
+            }
+            return open_optical(|device| {
+                device.set_live();
+                self.play(stop, stats, hud, plan, true, Some(device), Some(options))
+            })
+            .map_err(|e| e.to_string());
+        }
+        let result = open_optical(|device| {
+            device.set_live();
+            self.play_cadenced(stop, stats, hud, plan, options, device)
+        });
+        result.map_err(|e| e.to_string())
+    }
+
+    fn play_cadenced(
+        &self,
+        stop: &Arc<AtomicBool>,
+        shared: &Arc<Mutex<Stats>>,
+        hud: &hud::Overlay,
+        plan: Plan,
+        options: GenerationOptions,
+        device: &mut gpu::Gpu,
+    ) -> Result<()> {
+        if !self.events()? {
+            return Ok(());
+        }
+        self.d
+            .c
+            .composite_redirect_window(self.id, Redirect::AUTOMATIC)?
+            .check()?;
+        let mut stats = Stats::default();
+        let clock = Instant::now();
+        let mut require_motion = false;
+        let mut surface_epoch = 0u64;
+        while !stop.load(Relaxed) && self.events()? {
+            let Some(rect) = self.rect(None)? else {
+                {
+                    let mut state = shared.lock().unwrap();
+                    state.output = None;
+                    state.processing = None;
+                    state.capture_size = None;
+                    state.effective_filter = None;
+                    state.rolling = None;
+                    state.health = CaptureHealth::HiddenTarget;
+                }
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            };
+            self.invalidated.set(false);
+            #[cfg(feature = "large-output-experimental")]
+            if !self.prepare_optical(rect, plan, options.mode, device, stop)? {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let Some(mut view) = Surface::new(
+                self,
+                rect,
+                plan,
+                require_motion,
+                Some(shared.clone()),
+                Some(stop.clone()),
+                true,
+            )?
+            else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            surface_epoch = surface_epoch.saturating_add(1);
+            let mut diag = Diagnostics::new("cadenced", surface_epoch, &stats);
+            let mut budget = BudgetBridge::new(Some(options), surface_epoch == 1);
+            let mut pacer = Pacer::default();
+            stats.budget_report = None;
+            let mut scratch = Vec::new();
+            let internal = view.scaler.plan.input;
+            let mut cadence = Cadenced::new(options, internal).ok_or("Cadencia inválida")?;
+            if let Some(b) = &budget {
+                if b.collecting() {
+                    cadence.planner.set_enabled(false);
+                }
+                b.publish(&mut stats);
+            } else {
+                stats.calibrating_baseline = false;
+                stats.baseline_fps = None;
+                stats.processed_copy_fps = None;
+            }
+            let epoch = Instant::now();
+            let mut tracker = Tracker::default();
+            let mut seen_drops = (0, 0);
+            let real_before = stats.dropped_originals;
+            let gen_before = stats.dropped_generations;
+            let mut last_panel: Option<Arc<hud::Panel>> = None;
+            let mut displayed: Option<Arc<[u8]>> = None;
+            // Never play stale generations across loss of focus or geometry changes.
+            'surface: while !stop.load(Relaxed)
+                && self.events()?
+                && !self.invalidated.get()
+                && !view.watch_tripped()
+                && self.rect(Some(view.window))? == Some(rect)
+            {
+                let sample_started = Instant::now();
+                let changed = view.read_changed(
+                    cadence.frames.back().map(|(_, last)| last.as_ref()),
+                    &mut scratch,
+                    Some(&mut diag),
+                )?;
+                pacer.sampled(sample_started.elapsed());
+                let at = epoch.elapsed();
+                stats.capture_samples += 1;
+                if !changed {
+                    stats.duplicate_samples += 1;
+                }
+                if !view.observe_source(changed)? {
+                    if view.watch_tripped() {
+                        break 'surface;
+                    }
+                    displayed = None;
+                    last_panel = None;
+                    cadence.planner.pause();
+                    cadence.intermediate.clear();
+                    if changed {
+                        stats.captured += 1;
+                        tracker.capture(at);
+                        cadence.frames.clear();
+                        cadence
+                            .frames
+                            .push_back((at, std::mem::take(&mut scratch).into()));
+                    }
+                    let (real, gen) = cadence.drop_counts();
+                    stats.dropped_originals = real_before + real;
+                    stats.dropped_generations = gen_before + gen;
+                    stats.dropped = stats.dropped_originals + stats.dropped_generations;
+                    record_cadence_drops(&cadence, &mut tracker, at, &mut seen_drops);
+                    stats.output = None;
+                    stats.processing = None;
+                    stats.capture_size = None;
+                    stats.effective_filter = None;
+                    stats.health = view.health;
+                    // Passthrough and watchdog warm-up are not verified OFF.
+                    if budget.as_ref().is_some_and(BudgetBridge::collecting) {
+                        if !tracker.reset(epoch.elapsed()) {
+                            return Err("No se pudo descartar una medición incompleta".into());
+                        }
+                        stats.rolling = None;
+                    } else {
+                        stats.rolling = tracker.sample(at, false);
+                    }
+                    stats.diagnostics = diag.sample(&stats, false);
+                    *shared.lock().unwrap() = stats;
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                if changed {
+                    let mut reasons = Vec::new();
+                    let mut report = None;
+                    if let Some((before, _)) = cadence.frames.back() {
+                        pacer.source(at.saturating_sub(*before));
+                    }
+                    cadence.ingest(
+                        at,
+                        std::mem::take(&mut scratch),
+                        |a, b, ratios, due| {
+                            let started = Instant::now();
+                            let begun = diag.begin();
+                            let batch = if let Some(budget) = &mut budget {
+                                let deadline = epoch + due.unwrap_or(at);
+                                let request = budget.request(&pacer, deadline, ratios.len() + 1);
+                                let result = device.with_live_budget(
+                                    (a, b),
+                                    (internal.width.into(), internal.height.into()),
+                                    3,
+                                    ratios,
+                                    request,
+                                    &mut budget.policy,
+                                )?;
+                                let actual = budget.policy.report();
+                                diag.busy(actual.busy_percent);
+                                report = Some(actual);
+                                result
+                            } else {
+                                device.with_confidence(
+                                    a,
+                                    b,
+                                    (internal.width.into(), internal.height.into()),
+                                    3,
+                                    ratios,
+                                    gpu::InterpolationOptions::default(),
+                                )?
+                            };
+                            diag.stage(Stage::GpuWall, begun);
+                            let ms = batch.gpu_ms;
+                            if ms > 0. {
+                                pacer.gpu(started.elapsed(), Duration::from_secs_f64(ms / 1000.));
+                            }
+                            Ok((
+                                batch
+                                    .slots
+                                    .into_iter()
+                                    .map(|slot| {
+                                        if let Some(reason) = slot.skip_reason {
+                                            reasons.push(reason);
+                                        }
+                                        slot.outcome
+                                    })
+                                    .collect(),
+                                ms,
+                            ))
+                        },
+                        &mut stats,
+                        Some(&mut tracker),
+                        || epoch.elapsed(),
+                    )?;
+                    if let Some(report) = report {
+                        if let Some(b) = &mut budget {
+                            b.report(epoch.elapsed(), report);
+                        }
+                        stats.budget_report = Some(report);
+                    }
+                    for reason in reasons {
+                        note_skip_reason(&mut stats, reason);
+                    }
+                }
+                let panel = hud.lock().unwrap().clone();
+                let changed = match (&last_panel, &panel) {
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    (None, None) => false,
+                    _ => true,
+                };
+                let mut acknowledge_panel = true;
+                let now = epoch.elapsed();
+                if let Some((kind, source_at, pixels, id)) = cadence.next(now, &mut stats) {
+                    let copied = Instant::now();
+                    if stop.load(Relaxed)
+                        || !view.show_measured(&pixels, panel.as_deref(), Some(&mut diag))?
+                    {
+                        break 'surface;
+                    }
+                    pacer.copied(copied.elapsed());
+                    match kind {
+                        Kind::Real => {
+                            tracker.copy_original(epoch.elapsed(), source_at);
+                            stats.source += 1;
+                            let elapsed =
+                                epoch.elapsed().saturating_sub(source_at).as_secs_f64() * 1000.;
+                            stats.latency_total_ms += elapsed;
+                            stats.latency_max_ms = stats.latency_max_ms.max(elapsed);
+                        }
+                        Kind::Generated => {
+                            if let Some(id) = id {
+                                tracker.copy_generated(id, epoch.elapsed(), source_at);
+                            }
+                            stats.generated += 1;
+                            #[cfg(test)]
+                            if displayed.as_deref() != Some(pixels.as_ref()) {
+                                stats.distinct += 1;
+                            }
+                        }
+                    }
+                    stats.presented += 1;
+                    stats.output = Some(rect.size);
+                    stats.processing = Some(internal);
+                    stats.capture_size = Some(rect.size);
+                    stats.effective_filter = Some(view.scaler.plan.effective_filter());
+                    stats.health = view.health;
+                    displayed = Some(pixels);
+                } else if changed {
+                    if displayed.is_some() {
+                        match view.repaint(panel.as_deref(), &diag)? {
+                            Repaint::Done => {}
+                            Repaint::Deferred => acknowledge_panel = false,
+                            Repaint::Retire => break 'surface,
+                        }
+                    } else {
+                        acknowledge_panel = false;
+                    }
+                }
+                stats.elapsed = clock.elapsed().as_secs_f64();
+                let (real, gen) = cadence.drop_counts();
+                stats.dropped_originals = real_before + real;
+                stats.dropped_generations = gen_before + gen;
+                stats.dropped = stats.dropped_originals + stats.dropped_generations;
+                let now = epoch.elapsed();
+                record_cadence_drops(&cadence, &mut tracker, now, &mut seen_drops);
+                tracker.backlog(now, cadence.planner.pending());
+                if let Some(b) = &mut budget {
+                    if b.sample(now, &mut tracker, &mut stats)? {
+                        cadence.planner.set_enabled(true);
+                        cadence.intermediate.clear();
+                        device.reset_live_epoch();
+                    }
+                    b.publish(&mut stats);
+                } else {
+                    stats.rolling = tracker.sample(now, false);
+                }
+                stats.diagnostics = diag.sample(&stats, false);
+                *shared.lock().unwrap() = stats;
+                if acknowledge_panel { last_panel = panel; }
+                // No sleep beyond the next deadline. GPU dispatch and sampling may still
+                // overrun it; Planner discards expired slots instead of a catch-up burst.
+                let sleep = cadence.next_due().map_or(Duration::from_millis(2), |when| {
+                    when.saturating_sub(epoch.elapsed())
+                        .min(Duration::from_millis(2))
+                });
+                if !sleep.is_zero() {
+                    thread::sleep(sleep);
+                }
+            }
+            // Count pending slots abandoned by an invalidated surface, not reuse them.
+            require_motion = view.watch_tripped()
+                || matches!(
+                    view.health,
+                    CaptureHealth::UnchangedPassthrough | CaptureHealth::Reacquiring
+                );
+            if require_motion {
+                stats.output = None;
+                stats.processing = None;
+                stats.capture_size = None;
+                stats.effective_filter = None;
+                stats.health = CaptureHealth::Reacquiring;
+            }
+            cadence.planner.pause();
+            device.reset_live_epoch();
+            let (real, gen) = cadence.drop_counts();
+            stats.dropped_originals = real_before + real;
+            stats.dropped_generations = gen_before + gen;
+            stats.dropped = stats.dropped_originals + stats.dropped_generations;
+            let now = epoch.elapsed();
+            record_cadence_drops(&cadence, &mut tracker, now, &mut seen_drops);
+            tracker.backlog(now, 0);
+            stats.rolling = tracker.sample(now, true);
+            stats.diagnostics = diag.sample(&stats, true);
+            *shared.lock().unwrap() = stats;
+        }
+        Ok(())
+    }
+
+    fn play(
+        &self,
+        stop: &Arc<AtomicBool>,
+        shared: &Arc<Mutex<Stats>>,
+        hud: &hud::Overlay,
+        plan: Plan,
+        fg: bool,
+        mut device: Option<&mut gpu::Gpu>,
+        options: Option<GenerationOptions>,
+    ) -> Result<()> {
+        if !self.events()? {
+            return Ok(());
+        }
+        self.d
+            .c
+            .composite_redirect_window(self.id, Redirect::AUTOMATIC)?
+            .check()?;
+        let mut stats = Stats::default();
+        let mut start = None;
+        let mut require_motion = false;
+        let mut surface_epoch = 0u64;
+        while !stop.load(Relaxed) && self.events()? {
+            let Some(rect) = self.rect(None)? else {
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.output = None;
+                    s.processing = None;
+                    s.capture_size = None;
+                    s.effective_filter = None;
+                    s.rolling = None;
+                    s.diagnostics = None;
+                    s.health = CaptureHealth::HiddenTarget;
+                }
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            };
+            self.invalidated.set(false);
+            #[cfg(feature = "large-output-experimental")]
+            if let Some(g) = device.as_deref_mut() {
+                if !self.prepare_optical(rect, plan, GenerationMode::X2, g, stop)? {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+            let Some(mut view) = Surface::new(
+                self,
+                rect,
+                plan,
+                require_motion,
+                Some(shared.clone()),
+                Some(stop.clone()),
+                fg,
+            )?
+            else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            surface_epoch = surface_epoch.saturating_add(1);
+            let internal = view.scaler.plan.input;
+            let mut previous: Option<(Instant, Vec<u8>)> = None;
+            let mut scratch = Vec::new();
+            let epoch = Instant::now();
+            let mut tracker = Tracker::default();
+            let mut pacer = Pacer::default();
+            let mut last_panel: Option<Arc<hud::Panel>> = None;
+            let maximize = options.is_some_and(|o| o.policy == GenerationPolicy::MaximizeCopies);
+            let mut budget = BudgetBridge::new(options, surface_epoch == 1);
+            stats.budget_report = None;
+            if let Some(b) = &budget {
+                b.publish(&mut stats);
+            } else {
+                stats.calibrating_baseline = false;
+                stats.baseline_fps = None;
+                stats.processed_copy_fps = None;
+            }
+            let mut diag = Diagnostics::new(
+                if !fg {
+                    "off"
+                } else if maximize {
+                    "x2_maximize"
+                } else {
+                    "x2"
+                },
+                surface_epoch,
+                &stats,
+            );
+            while !stop.load(Relaxed)
+                && self.events()?
+                && !self.invalidated.get()
+                && !view.watch_tripped()
+                && self.rect(Some(view.window))? == Some(rect)
+            {
+                let begin = Instant::now();
+                let changed = view.read_changed(
+                    previous.as_ref().map(|(_, last)| last.as_slice()),
+                    &mut scratch,
+                    Some(&mut diag),
+                )?;
+                pacer.sampled(begin.elapsed());
+                let at = Instant::now();
+                let source_at = at.saturating_duration_since(epoch);
+                stats.capture_samples += 1;
+                if changed {
+                    tracker.capture(source_at);
+                    stats.captured += 1;
+                } else {
+                    stats.duplicate_samples += 1;
+                }
+                if !view.observe_source(changed)? {
+                    if view.watch_tripped() {
+                        break;
+                    }
+                    if changed {
+                        if let Some((_, old)) = previous.replace((at, std::mem::take(&mut scratch)))
+                        {
+                            scratch = old;
+                        }
+                    }
+                    stats.output = None;
+                    stats.processing = None;
+                    stats.capture_size = None;
+                    stats.effective_filter = None;
+                    stats.health = view.health;
+                    // Passthrough and watchdog warm-up are not verified OFF.
+                    if budget.as_ref().is_some_and(BudgetBridge::collecting) {
+                        if !tracker.reset(epoch.elapsed()) {
+                            return Err("No se pudo descartar una medición incompleta".into());
+                        }
+                        stats.rolling = None;
+                    } else {
+                        stats.rolling = tracker.sample(epoch.elapsed(), false);
+                    }
+                    stats.diagnostics = diag.sample(&stats, false);
+                    *shared.lock().unwrap() = stats;
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let panel = hud.lock().unwrap().clone();
+                if !changed {
+                    if let Some((before, _)) = &previous {
+                        let panel_changed = match (&last_panel, &panel) {
+                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        // No HUD-only repaint when health is waiting or stale.
+                        if panel_changed && view.health == CaptureHealth::Live {
+                            match view.repaint(panel.as_deref(), &diag)? {
+                                Repaint::Done => last_panel = panel,
+                                Repaint::Deferred => {}
+                                Repaint::Retire => break,
+                            }
+                        }
+                        let now = epoch.elapsed();
+                        if tracker.due(now) || diag.due() {
+                            // Even an unchanged poll can be the first fresh
+                            // report after 500 ms. Never consume it as HUD only.
+                            if let Some(b) = &mut budget {
+                                if b.sample(now, &mut tracker, &mut stats)? {
+                                    if let Some(g) = device.as_deref_mut() {
+                                        g.reset_live_epoch();
+                                    }
+                                }
+                                b.publish(&mut stats);
+                            } else {
+                                stats.rolling = tracker.sample(now, false);
+                            }
+                            stats.diagnostics = diag.sample(&stats, false);
+                            *shared.lock().unwrap() = stats;
+                        }
+                        let wait = pacer.poll_delay(before.elapsed(), true);
+                        if !wait.is_zero() {
+                            thread::sleep(wait);
+                        }
+                    }
+                    continue;
+                }
+                let rgb = std::mem::take(&mut scratch);
+                if let Some((before, last)) = &previous {
+                    let interval = at.duration_since(*before);
+                    pacer.source(interval);
+                    if fg && !budget.as_mut().is_some_and(BudgetBridge::defer_direct) {
+                        let outcome = if interval > Duration::from_millis(200)
+                            || (!maximize && !pacer.can_dispatch(at.elapsed()))
+                        {
+                            stats.skip_deadline += 1;
+                            stats.skipped += 1;
+                            None
+                        } else if let Some(g) = device.as_deref_mut() {
+                            let started = Instant::now();
+                            let stamp = diag.begin();
+                            // Same shader/threshold as legacy; precise result reason
+                            // from confidence wrapper, not guessed from duration.
+                            let batch = if let Some(b) = &mut budget {
+                                let deadline =
+                                    at + pacer.measured_period().unwrap_or(Duration::ZERO);
+                                let request = b.request(&pacer, deadline, 2);
+                                let result = g.midpoint_with_budget(
+                                    last,
+                                    &rgb,
+                                    (internal.width.into(), internal.height.into()),
+                                    3,
+                                    request,
+                                    &mut b.policy,
+                                )?;
+                                let report = b.policy.report();
+                                diag.busy(report.busy_percent);
+                                b.report(epoch.elapsed(), report);
+                                stats.budget_report = Some(report);
+                                result
+                            } else {
+                                g.with_confidence(
+                                    last,
+                                    &rgb,
+                                    (internal.width.into(), internal.height.into()),
+                                    3,
+                                    &[(1, 2)],
+                                    gpu::InterpolationOptions::default(),
+                                )?
+                            };
+                            let wall = started.elapsed();
+                            diag.stage(Stage::GpuWall, stamp);
+                            let gpu_ms = batch.gpu_ms;
+                            let slot = batch
+                                .slots
+                                .into_iter()
+                                .next()
+                                .ok_or("Falta fotograma intermedio")?;
+                            if gpu_ms > 0. {
+                                pacer.gpu(wall, Duration::from_secs_f64(gpu_ms / 1000.));
+                                tracker.gpu_ms(epoch.elapsed(), gpu_ms);
+                                stats.gpu_ms += gpu_ms;
+                            }
+                            if let Some(reason) = slot.skip_reason {
+                                note_skip_reason(&mut stats, reason);
+                            }
+                            Some(slot.outcome)
+                        } else {
+                            #[cfg(test)]
+                            {
+                                Some(
+                                    frost_render::midpoint(
+                                        last,
+                                        &rgb,
+                                        internal.width.into(),
+                                        internal.height.into(),
+                                        3,
+                                    )
+                                    .map_err(|_| "CPU")?,
+                                )
+                            }
+                            #[cfg(not(test))]
+                            {
+                                return Err("GPU no disponible".into());
+                            }
+                        };
+                        if let Some(out) = outcome {
+                            match out {
+                                Outcome::Generated(mid) => {
+                                    let id = tracker.generated(epoch.elapsed());
+                                    stats.generated_ready += 1;
+                                    // A late intermediate has no value if it delays
+                                    // the original. Never queue a catch-up burst.
+                                    if !pacer.can_show_generated(at.elapsed()) {
+                                        stats.skip_deadline += 1;
+                                        stats.skipped += 1;
+                                        stats.dropped_generations += 1;
+                                        tracker.dropped(epoch.elapsed(), DropStage::Renderer, 1);
+                                    } else {
+                                        let t = Instant::now();
+                                        if stop.load(Relaxed)
+                                            || !view.show_measured(
+                                                &mid,
+                                                panel.as_deref(),
+                                                Some(&mut diag),
+                                            )?
+                                        {
+                                            break;
+                                        }
+                                        let cost = t.elapsed();
+                                        pacer.copied(cost);
+                                        #[cfg(test)]
+                                        if &mid != last && mid != rgb {
+                                            stats.distinct += 1;
+                                        }
+                                        if let Some(id) = id {
+                                            tracker.copy_generated(id, epoch.elapsed(), source_at);
+                                        }
+                                        stats.generated += 1;
+                                        stats.presented += 1;
+                                        let wait = pacer.wait_after_generated(at.elapsed(), cost);
+                                        if !wait.is_zero() {
+                                            thread::sleep(wait);
+                                        }
+                                    }
+                                }
+                                Outcome::Skip => stats.skipped += 1,
+                            }
+                        }
+                    }
+                }
+                let copy_started = Instant::now();
+                if stop.load(Relaxed)
+                    || !view.show_measured(&rgb, panel.as_deref(), Some(&mut diag))?
+                {
+                    break;
+                }
+                pacer.copied(copy_started.elapsed());
+                stats.output = Some(rect.size);
+                stats.processing = Some(internal);
+                stats.capture_size = Some(rect.size);
+                stats.effective_filter = Some(view.scaler.plan.effective_filter());
+                stats.health = view.health;
+                stats.presented += 1;
+                stats.source += 1;
+                tracker.copy_original(epoch.elapsed(), source_at);
+                let delay = at.elapsed().as_secs_f64() * 1000.;
+                stats.latency_total_ms += delay;
+                stats.latency_max_ms = stats.latency_max_ms.max(delay);
+                stats.elapsed = start.get_or_insert(at).elapsed().as_secs_f64();
+                tracker.backlog(epoch.elapsed(), 0);
+                let now = epoch.elapsed();
+                if let Some(b) = &mut budget {
+                    if b.sample(now, &mut tracker, &mut stats)? {
+                        if let Some(g) = device.as_deref_mut() {
+                            g.reset_live_epoch();
+                        }
+                    }
+                    b.publish(&mut stats);
+                } else {
+                    stats.rolling = tracker.sample(now, false);
+                }
+                stats.dropped = stats.dropped_originals + stats.dropped_generations;
+                stats.diagnostics = diag.sample(&stats, false);
+                *shared.lock().unwrap() = stats;
+                if let Some((_, old)) = previous.replace((at, rgb)) {
+                    scratch = old;
+                }
+                last_panel = panel;
+                let wait = pacer.poll_delay(at.elapsed(), false);
+                if !wait.is_zero() {
+                    thread::sleep(wait);
+                }
+            }
+            require_motion = view.watch_tripped()
+                || matches!(
+                    view.health,
+                    CaptureHealth::UnchangedPassthrough | CaptureHealth::Reacquiring
+                );
+            if require_motion {
+                stats.output = None;
+                stats.processing = None;
+                stats.capture_size = None;
+                stats.effective_filter = None;
+                stats.health = CaptureHealth::Reacquiring;
+            }
+            if let Some(g) = device.as_deref_mut() {
+                if maximize {
+                    g.reset_live_epoch();
+                }
+            }
+            stats.rolling = tracker.sample(epoch.elapsed(), true);
+            stats.diagnostics = diag.sample(&stats, true);
+            *shared.lock().unwrap() = stats;
+        }
+        Ok(())
+    }
+}
+
+struct BudgetBridge {
+    policy: LiveBudgetPolicy,
+    baseline: Option<DeliveryRate>,
+    processed: Option<DeliveryRate>,
+    serial: u64,
+    calibration: Calibration,
+    first_trial_source: bool,
+    trial_started: Option<Duration>,
+    last_evidence: Option<Duration>,
+}
+impl BudgetBridge {
+    fn new(options: Option<GenerationOptions>, _baseline_valid: bool) -> Option<Self> {
+        if options?.policy != GenerationPolicy::MaximizeCopies {
+            return None;
+        }
+        // A scalar cannot prove epoch, clean source or independent windows.
+        // Never import a saved FPS number into this same-surface comparison.
+        Some(Self {
+            policy: LiveBudgetPolicy::new(LiveBudgetConfig::maximize_delivered())
+                .expect("fixed valid policy"),
+            baseline: None,
+            processed: None,
+            serial: 1,
+            calibration: Calibration::default(),
+            first_trial_source: false,
+            trial_started: None,
+            last_evidence: None,
+        })
+    }
+    fn collecting(&self) -> bool {
+        self.baseline.is_none()
+    }
+    fn publish(&self, stats: &mut Stats) {
+        stats.calibrating_baseline = self.collecting();
+        stats.baseline_fps = self.baseline.map(|b| b.fps);
+        stats.processed_copy_fps = self.processed.map(|b| b.fps);
+    }
+    fn report(&mut self, now: Duration, report: frost_vulkan_demo::live_budget::LiveBudgetReport) {
+        if matches!(
+            report.reason,
+            Some(gpu::SkipReason::NoNetGain | gpu::SkipReason::LatencyBudget)
+        ) {
+            // Deliberate backoff is not a processed trial observation. After
+            // policy cooldown a real GPU submission starts a fresh window.
+            self.trial_started = None;
+            self.processed = None;
+            self.last_evidence = None;
+        } else if report.dispatched && self.trial_started.is_none() {
+            self.trial_started = Some(now);
+            self.last_evidence = None;
+        }
+    }
+    /// Called only on the active surface, after draining capture, copy and
+    /// drop events. During collection the planner is disabled, or the direct
+    /// X2 dispatch gate is closed. No HUD repaint enters the submit ring.
+    fn sample(
+        &mut self,
+        now: Duration,
+        tracker: &mut Tracker,
+        stats: &mut Stats,
+    ) -> Result<bool> {
+        if !self.collecting() {
+            let fresh = tracker.due(now);
+            stats.rolling = tracker.sample(now, false);
+            if fresh && tracker.sampled_at(now) {
+                self.observe(now, stats.rolling);
+            }
+            return Ok(false);
+        }
+        let (snapshot, evidence) = tracker.sample_off(now, &mut self.calibration);
+        stats.rolling = snapshot;
+        let Evidence::Ready(reference) = evidence else {
+            return Ok(false);
+        };
+        if !tracker.reset(now) {
+            return Err("No se pudo iniciar una época de medición".into());
+        }
+        self.baseline = Some(DeliveryRate {
+            serial: 1,
+            fps: reference.copies_per_second,
+            window: reference.window,
+            metric: DeliveryMetric::SuccessfulCopies,
+            latency_p95: None,
+        });
+        self.trial_started = None;
+        self.processed = None;
+        self.last_evidence = None;
+        self.first_trial_source = true;
+        stats.rolling = None;
+        Ok(true)
+    }
+
+    // Only the direct X2 path needs this guard. Cadenced playback resets
+    // its source pair automatically when set_enabled(true) takes effect.
+    fn defer_direct(&mut self) -> bool {
+        self.collecting() || std::mem::take(&mut self.first_trial_source)
+    }
+
+    fn observe(
+        &mut self,
+        now: Duration,
+        snapshot: Option<frost_frame_stats::rolling::Snapshot>,
+    ) -> bool {
+        let Some(s) = snapshot.filter(|s| {
+            s.span >= Duration::from_secs(1) && s.submitted.complete && s.source.complete
+        }) else {
+            return false;
+        };
+        let Some(fps) = s.submitted.per_second else {
+            return false;
+        };
+        // Only a full post-dispatch window qualifies as active evidence. A
+        // deliberate OFF/calibration/cooldown sample cannot trigger NoNetGain.
+        let Some(trial) = self.trial_started else {
+            return false;
+        };
+        if now.saturating_sub(trial) < s.span
+            || self
+                .last_evidence
+                .is_some_and(|last| now.saturating_sub(last) < s.span)
+        {
+            return false;
+        }
+        self.serial = self.serial.saturating_add(1);
+        self.processed = Some(DeliveryRate {
+            serial: self.serial,
+            fps,
+            window: s.span,
+            metric: DeliveryMetric::SuccessfulCopies,
+            latency_p95: s.capture_to_submit.samples.p95,
+        });
+        self.last_evidence = Some(now);
+        false
+    }
+    fn request(&self, pacer: &Pacer, deadline: Instant, copies: usize) -> LiveBudgetRequest {
+        let estimated = pacer
+            .measured_costs(copies)
+            .map(|(total, gpu, tail)| CostEstimate { total, gpu, tail });
+        LiveBudgetRequest {
+            deadline,
+            inputs: BudgetInputs {
+                source_period: pacer.measured_period(),
+                estimated,
+                backlog: 0,
+                delivery: DeliveryEvidence {
+                    baseline: self.baseline,
+                    processed: self.processed,
+                },
+            },
+            options: gpu::InterpolationOptions::default(),
+        }
+    }
+}
+
+fn note_skip_reason(stats: &mut Stats, reason: gpu::SkipReason) {
+    #[allow(unreachable_patterns)]
+    match reason {
+        gpu::SkipReason::DeviceBusy => stats.skip_busy += 1,
+        gpu::SkipReason::SceneChange => stats.skip_cut += 1,
+        gpu::SkipReason::LowConfidence => stats.skip_confidence += 1,
+        gpu::SkipReason::Deadline => stats.skip_deadline += 1,
+        gpu::SkipReason::Backlog => stats.skip_backlog += 1,
+        gpu::SkipReason::NoNetGain => stats.skip_no_gain += 1,
+        gpu::SkipReason::LatencyBudget => stats.skip_latency_budget += 1,
+        gpu::SkipReason::SourceRate => stats.skip_source_rate += 1,
+        gpu::SkipReason::BudgetUnavailable => stats.skip_budget_unknown += 1,
+        _ => stats.skip_unknown += 1,
+    }
+}
+
+fn record_cadence_drops(
+    cadence: &Cadenced,
+    tracker: &mut Tracker,
+    now: Duration,
+    seen: &mut (u64, u64),
+) {
+    let d = cadence.planner.drop_counts();
+    let planner = d.queued_real + d.queued_generated + d.rejected_real + d.rejected_generated;
+    let renderer = cadence.extra_real + cadence.extra_generated;
+    tracker.dropped(now, DropStage::Planner, planner.saturating_sub(seen.0));
+    tracker.dropped(now, DropStage::Renderer, renderer.saturating_sub(seen.1));
+    *seen = (planner, renderer);
+}
+/// Avoid allocating or converting/writing RGB when the sampled image is
+/// unchanged. Compare actual displayed channels, not X11 padding bytes.
+fn decode_rgb_if_changed(
+    raw: &[u8],
+    size: Resolution,
+    small: Resolution,
+    sample_x: &[usize],
+    previous: Option<&[u8]>,
+    rgb: &mut Vec<u8>,
+) -> bool {
+    let rows = || {
+        (0..small.height as usize).map(|y| {
+            let sy = (2 * y + 1) * size.height as usize / (2 * small.height as usize);
+            &raw[4 * sy * size.width as usize..][..4 * size.width as usize]
+        })
+    };
+    if let Some(prev) = previous.filter(|p| p.len() == small.pixels() * 3) {
+        let same = if small == size {
+            prev.as_chunks::<3>()
+                .0
+                .iter()
+                .zip(raw.as_chunks::<4>().0)
+                .all(|(&[r, g, b], p)| p[0] == b && p[1] == g && p[2] == r)
+        } else {
+            rows()
+                .zip(prev.chunks_exact(small.width as usize * 3))
+                .all(|(row, old)| {
+                    sample_x
+                        .iter()
+                        .zip(old.as_chunks::<3>().0)
+                        .all(|(&i, &[r, g, b])| row[i] == b && row[i + 1] == g && row[i + 2] == r)
+                })
+        };
+        if same {
+            return false;
+        }
+    }
+    rgb.resize(small.pixels() * 3, 0);
+    if small == size {
+        for (p, &[b, g, r, _]) in rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(raw.as_chunks::<4>().0)
+        {
+            *p = [r, g, b];
+        }
+    } else {
+        for (row, dst) in rows().zip(rgb.chunks_exact_mut(small.width as usize * 3)) {
+            for (&i, p) in sample_x.iter().zip(dst.as_chunks_mut::<3>().0) {
+                *p = [row[i + 2], row[i + 1], row[i]];
+            }
+        }
+    }
+    true
+}
+
+// Own the source pixels only as long as a pending planned slot can need them.
+// This also bounds GPU output cache memory even at high source/refresh rates.
+struct Cadenced {
+    planner: Planner,
+    frames: VecDeque<(Duration, Arc<[u8]>)>,
+    intermediate: VecDeque<Intermediate>,
+    extra_real: u64,
+    extra_generated: u64,
+    max_images: usize,
+}
+struct Intermediate {
+    due: Duration,
+    pixels: Arc<[u8]>,
+    id: Option<SubmissionId>,
+}
+impl Cadenced {
+    fn new(options: GenerationOptions, size: Resolution) -> Option<Self> {
+        let pixels = size.pixels().checked_mul(3)?;
+        if pixels == 0 {
+            return None;
+        }
+        Some(Self {
+            planner: options.planner()?,
+            frames: VecDeque::new(),
+            intermediate: VecDeque::new(),
+            extra_real: 0,
+            extra_generated: 0,
+            max_images: (64 * 1024 * 1024 / pixels).clamp(4, 24),
+        })
+    }
+    fn drop_counts(&self) -> (u64, u64) {
+        let d = self.planner.drop_counts();
+        (
+            self.extra_real + d.rejected_real + d.queued_real,
+            self.extra_generated + d.rejected_generated + d.queued_generated,
+        )
+    }
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        let (a, b) = self.drop_counts();
+        a + b
+    }
+    fn next_due(&self) -> Option<Duration> {
+        self.planner.queued().next().map(|s| s.due)
+    }
+    fn ingest(
+        &mut self,
+        now: Duration,
+        rgb: Vec<u8>,
+        mut render: impl FnMut(
+            &[u8],
+            &[u8],
+            &[(u32, u32)],
+            Option<Duration>,
+        ) -> Result<(Vec<Outcome>, f64)>,
+        stats: &mut Stats,
+        mut tracker: Option<&mut Tracker>,
+        completed: impl Fn() -> Duration,
+    ) -> Result<()> {
+        if self.frames.back().is_some_and(|(_, p)| p.as_ref() == rgb) {
+            return Ok(());
+        }
+        let previous = self.frames.back().cloned();
+        if !self.planner.push(now, false) {
+            return Ok(());
+        }
+        stats.captured += 1;
+        if let Some(t) = tracker.as_deref_mut() {
+            t.capture(now);
+        }
+        let rgb: Arc<[u8]> = rgb.into();
+        self.frames.push_back((now, rgb.clone()));
+        if let Some((before, last)) = previous {
+            // Planner limits due times by refresh, rejects slow pairs, and may give
+            // non-multiple adaptive fractions. Dispatch at most three slots together.
+            let pending: Vec<Slot> = self
+                .planner
+                .queued()
+                .filter(|s| s.kind == Kind::Generated && s.left == before && s.right == now)
+                .collect();
+            let n = pending.len();
+            let max = n.min(gpu::MAX_SLOTS);
+            let mut due = Vec::with_capacity(max);
+            let mut ratios = Vec::with_capacity(max);
+            for i in 0..max {
+                // If adaptive target exceeds the supported multiplier, choose
+                // evenly spaced interior slots. Missing planned slots will drop.
+                let slot = pending[i * n / max];
+                let req = self.planner.request(
+                    slot,
+                    Source { id: 1, at: before },
+                    Some(Source { id: 2, at: now }),
+                );
+                if let Some(req) = req {
+                    if let Ok(frac) = gpu::planner_fraction(req.numerator, req.denominator) {
+                        if ratios.last() != Some(&frac) {
+                            due.push(slot.due);
+                            ratios.push(frac);
+                        }
+                    }
+                }
+            }
+            if !ratios.is_empty() {
+                let earliest = self
+                    .planner
+                    .queued()
+                    .find(|s| s.kind == Kind::Real)
+                    .map(|s| s.due)
+                    .or_else(|| due.first().copied());
+                let (out, ms) = render(&last, &rgb, &ratios, earliest)?;
+                if out.len() != due.len() {
+                    return Err("Número de fotogramas generado incorrecto".into());
+                }
+                stats.gpu_ms += ms;
+                let done = completed();
+                if ms > 0. {
+                    if let Some(t) = tracker.as_deref_mut() {
+                        t.gpu_ms(done, ms);
+                    }
+                }
+                let mut skip = false;
+                for (due, out) in due.into_iter().zip(out) {
+                    match out {
+                        Outcome::Generated(p) => {
+                            stats.generated_ready += 1;
+                            let id = tracker.as_deref_mut().and_then(|t| t.generated(done));
+                            self.intermediate.push_back(Intermediate {
+                                due,
+                                pixels: p.into(),
+                                id,
+                            });
+                        }
+                        Outcome::Skip => {
+                            skip = true;
+                        }
+                    }
+                }
+                if skip {
+                    stats.skipped += 1;
+                }
+            }
+        }
+        self.prune();
+        Ok(())
+    }
+    fn prune(&mut self) {
+        let newest = self.frames.back().map(|(at, _)| *at);
+        self.frames.retain(|(at, _)| {
+            newest == Some(*at)
+                || self
+                    .planner
+                    .queued()
+                    .any(|s| s.kind == Kind::Real && s.left == *at)
+        });
+        self.intermediate.retain(|frame| {
+            self.planner
+                .queued()
+                .any(|s| s.kind == Kind::Generated && s.due == frame.due)
+        });
+        while self.frames.len() + self.intermediate.len() > self.max_images {
+            // Never remove the latest source; discard oldest generated work first.
+            if self.intermediate.pop_front().is_none() {
+                self.frames.pop_front();
+            }
+            // Count eviction when the corresponding slot is consumed (or Planner
+            // expires that slot), not twice here.
+        }
+    }
+    fn next(
+        &mut self,
+        now: Duration,
+        _stats: &mut Stats,
+    ) -> Option<(Kind, Duration, Arc<[u8]>, Option<SubmissionId>)> {
+        let slot = self.planner.poll(now)?;
+        let frame = match slot.kind {
+            Kind::Real => self
+                .frames
+                .iter()
+                .find(|(at, _)| *at == slot.left)
+                .map(|(_, p)| (slot.left, p.clone(), None)),
+            Kind::Generated => self
+                .intermediate
+                .iter()
+                .find(|f| f.due == slot.due)
+                .map(|f| (slot.right, f.pixels.clone(), f.id)),
+        };
+        self.prune();
+        if frame.is_none() {
+            match slot.kind {
+                Kind::Real => self.extra_real += 1,
+                Kind::Generated => self.extra_generated += 1,
+            }
+        }
+        frame.map(|(at, p, id)| (slot.kind, at, p, id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{App, Message};
+    fn create(d: &Display, title: &str) -> Window {
+        let id = d.c.generate_id().unwrap();
+        d.c.create_window(
+            24,
+            id,
+            d.root,
+            50,
+            50,
+            400,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            d.c.setup().roots[d.screen].root_visual,
+            &CreateWindowAux::new()
+                .background_pixel(0x123456)
+                .event_mask(
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::KEY_PRESS,
+                ),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        d.c.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        d.c.map_window(id).unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(250));
+        id
+    }
+    fn layer(d: &Display, id: Window) -> Option<Window> {
+        d.c.query_tree(d.root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .find(|&w| {
+                d.c.get_property(false, w, d.a.WM_TRANSIENT_FOR, AtomEnum::WINDOW, 0, 1)
+                    .unwrap()
+                    .reply()
+                    .ok()
+                    .and_then(|v| v.value32()?.next())
+                    == Some(id)
+            })
+    }
+    fn geometry(d: &Display, id: Window) -> (i16, i16, u16, u16) {
+        let pos =
+            d.c.translate_coordinates(id, d.root, 0, 0)
+                .unwrap()
+                .reply()
+                .unwrap();
+        let g = d.c.get_geometry(id).unwrap().reply().unwrap();
+        (pos.dst_x, pos.dst_y, g.width, g.height)
+    }
+    fn wait(app: &mut App, predicate: impl Fn(&App) -> bool) {
+        let now = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(15));
+            app.update(Message::Tick(Instant::now()));
+            if predicate(app) {
+                return;
+            }
+            assert!(
+                now.elapsed() < Duration::from_secs(3),
+                "timeout {:?} {:?}",
+                app.error,
+                app.stats
+            );
+        }
+    }
+    fn finish_countdown(app: &mut App) {
+        let start = app.countdown.unwrap().0;
+        while start.elapsed() < frost_ui::DELAY {
+            assert!(app.live.is_none());
+            thread::sleep(Duration::from_millis(25));
+        }
+        wait(app, |a| a.stats.source > 0);
+    }
+    #[test]
+    #[ignore = "solo KWin virtual privado"]
+    fn virtual_capture_watchdog() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestWatchdog");
+        let target = Target::focused(Display::connect().unwrap()).unwrap();
+        target
+            .d
+            .c
+            .composite_redirect_window(id, Redirect::AUTOMATIC)
+            .unwrap()
+            .check()
+            .unwrap();
+        let rect = target.rect(None).unwrap().unwrap();
+        let mut view = Surface::new(
+            &target,
+            rect,
+            Plan::native(rect.size),
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let first = view.read().unwrap();
+        assert!(view.observe_source(true).unwrap());
+        assert!(view.show(&first, None).unwrap());
+        let cover = view.window;
+        let mapped = || {
+            d.c.get_window_attributes(cover)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .map_state
+                == MapState::VIEWABLE
+        };
+        assert!(mapped());
+        // Simulate capture/render worker stalled, with no heartbeat and no
+        // calls into Surface. The independent watcher must reveal source.
+        thread::sleep(STALE_LIMIT + Duration::from_millis(60));
+        assert!(view.watch_tripped());
+        assert!(!mapped());
+        assert!(!view.show(&first, None).unwrap()); // old worker cannot Remap stale output
+        assert!(!view.observe_source(false).unwrap());
+        assert_eq!(view.health, CaptureHealth::UnchangedPassthrough);
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new().foreground(0xff0011))
+            .unwrap()
+            .check()
+            .unwrap();
+        let draw = |color| {
+            d.c.change_gc(gc, &ChangeGCAux::new().foreground(color))
+                .unwrap();
+            d.c.poly_fill_rectangle(
+                id,
+                gc,
+                &[Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 40,
+                    height: 40,
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        };
+        drop(view);
+        assert!(layer(&d, id).is_none());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut view = Surface::new(
+            &target,
+            rect,
+            Plan::native(rect.size),
+            true,
+            None,
+            Some(stop.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let cover = view.window;
+        let mapped = || {
+            d.c.get_window_attributes(cover)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .map_state
+                == MapState::VIEWABLE
+        };
+        draw(0xff0011);
+        let second = view.read().unwrap();
+        assert_ne!(first, second);
+        assert!(!view.observe_source(true).unwrap());
+        assert_eq!(view.health, CaptureHealth::Reacquiring);
+        assert!(!mapped());
+        draw(0x0011ff);
+        let third = view.read().unwrap();
+        assert_ne!(second, third);
+        assert!(view.observe_source(true).unwrap());
+        assert!(view.show(&third, None).unwrap());
+        assert!(mapped());
+        assert_eq!(view.health, CaptureHealth::Live);
+        stop.store(true, Relaxed);
+        let stopping = Instant::now();
+        while mapped() {
+            assert!(
+                stopping.elapsed() < STALE_LIMIT,
+                "stop did not promptly unmap"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!view.show(&third, None).unwrap());
+        drop(view);
+        assert!(layer(&d, id).is_none());
+        d.c.destroy_window(id).unwrap().check().unwrap();
+        println!(
+            "stalled worker unmap, stale remap refused, two-change resume and fresh pixels OK"
+        );
+    }
+
+    #[test]
+    #[ignore = "solo GL software KWin virtual privado"]
+    fn virtual_gl_capture_health() {
+        use std::process::{Child, Command, Stdio};
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
+        for full in [false, true] {
+            let mut command = Command::new("nice");
+            command.args(["-n", "19", "glxgears", "-geometry", "480x240+20+40"]);
+            if full {
+                command.arg("-fullscreen");
+            }
+            let fixture = Fixture(
+                command
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let begin = Instant::now();
+            let target = loop {
+                if let Ok(target) = Display::connect().and_then(Target::focused) {
+                    break target;
+                }
+                assert!(
+                    begin.elapsed() < Duration::from_secs(5),
+                    "GL fixture did not map fullscreen={full}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            let id = target.id;
+            let d = Display::connect().unwrap();
+            let rect = target.rect(None).unwrap().unwrap();
+            let name =
+                d.c.get_property(false, id, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 100)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .value;
+            assert!(String::from_utf8_lossy(&name)
+                .to_lowercase()
+                .contains("glxgears"));
+            let mut session = crate::Live::start(
+                crate::live::Input::Window(Box::new(target)),
+                false,
+                false,
+                Plan::native(Resolution::SD),
+            );
+            let t = Instant::now();
+            while session.stats().source < 8 && t.elapsed() < Duration::from_secs(3) {
+                assert!(
+                    !session.finished(),
+                    "GL capture stopped {:?}",
+                    session.stats()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            let measured = session.stats();
+            assert!(
+                measured.source >= 8 && measured.captured >= 8,
+                "GL fixture stale {measured:?}"
+            );
+            println!(
+                "GL own fullscreen={full}, size={:?}, captured={}, copied={}, health={:?}",
+                rect.size, measured.captured, measured.source, measured.health
+            );
+            if !full {
+                // Resize only our fixture. Ensure fresh name/geometry and no
+                // stale opaque overlay after the transition.
+                d.c.configure_window(id, &ConfigureWindowAux::new().width(560u32).height(280u32))
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                let begin = Instant::now();
+                let expected = Resolution {
+                    width: 560,
+                    height: 280,
+                };
+                while session.stats().output != Some(expected)
+                    && begin.elapsed() < Duration::from_secs(3)
+                    && !session.finished()
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                if session.finished() {
+                    let err = session.finish();
+                    assert!(err.is_err());
+                    assert!(layer(&d, id).is_none());
+                    println!("GL resize fail-closed {err:?}");
+                    drop(fixture);
+                    continue;
+                }
+                assert_eq!(session.stats().output, Some(expected));
+            }
+            session.finish().unwrap();
+            assert!(layer(&d, id).is_none());
+            drop(fixture);
+        }
+    }
+
+    #[cfg(feature = "large-output-experimental")]
+    #[test]
+    #[ignore = "one frame, private software KWin only (4K)"]
+    fn virtual_uhd_transport() {
+        use crate::scale::{Filter, ProcessingSize};
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
+        let d = Display::connect().unwrap();
+        let size = Resolution {
+            width: 3840,
+            height: 2160,
+        };
+        assert_eq!(
+            (
+                d.c.setup().roots[d.screen].width_in_pixels,
+                d.c.setup().roots[d.screen].height_in_pixels
+            ),
+            (size.width, size.height)
+        );
+        let id = create(&d, "Frost private UHD fixture");
+        let fullscreen =
+            d.c.intern_atom(false, b"_NET_WM_STATE_FULLSCREEN")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom;
+        let event = ClientMessageEvent::new(32, id, d.a._NET_WM_STATE, [1, fullscreen, 0, 1, 0]);
+        d.c.send_event(
+            false,
+            d.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let started = Instant::now();
+        while geometry(&d, id).2 != size.width || geometry(&d, id).3 != size.height {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "fullscreen fixture did not resize"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new().foreground(0x1267a9))
+            .unwrap()
+            .check()
+            .unwrap();
+        d.c.poly_fill_rectangle(
+            id,
+            gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            }],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        d.c.change_gc(gc, &ChangeGCAux::new().foreground(0xd02541))
+            .unwrap()
+            .check()
+            .unwrap();
+        d.c.poly_fill_rectangle(
+            id,
+            gc,
+            &[Rectangle {
+                x: 1200,
+                y: 600,
+                width: 640,
+                height: 400,
+            }],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let target = Target::focused(Display::connect().unwrap()).unwrap();
+        let rect = target.rect(None).unwrap().unwrap();
+        assert_eq!(rect.size, size);
+        assert_eq!(target.monitor_extent(rect).unwrap(), size);
+        target
+            .d
+            .c
+            .composite_redirect_window(id, Redirect::AUTOMATIC)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(target.events().unwrap());
+        target.invalidated.set(false);
+        let plan = Plan::window_processing(ProcessingSize::Percent(50), Filter::Bilinear);
+        let mut view = Surface::new(&target, rect, plan, false, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.scaler.plan.input, Resolution::FHD);
+        let begun = Instant::now();
+        let pixels = view.read().unwrap();
+        let capture = begun.elapsed();
+        assert_eq!(pixels.len(), Resolution::FHD.pixels() * 3);
+        assert_eq!(&pixels[0..3], &[0x12, 0x67, 0xa9]);
+        assert!(view.observe_source(true).unwrap());
+        let shown = Instant::now();
+        let displayed = view.show(&pixels, None).unwrap();
+        assert!(
+            displayed,
+            "4K copy fail-open: invalidated={} tripped={} mapped={} rect={:?} elapsed={:?}",
+            target.invalidated.get(),
+            view.watch_tripped(),
+            view.mapped,
+            target.rect(Some(view.window)),
+            shown.elapsed()
+        );
+        let copy = shown.elapsed();
+        for (x, y, want) in [
+            (100, 100, [0xa9, 0x67, 0x12]),
+            (1500, 800, [0x41, 0x25, 0xd0]),
+        ] {
+            let got =
+                d.c.get_image(ImageFormat::Z_PIXMAP, view.window, x, y, 1, 1, u32::MAX)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .data;
+            assert_eq!(got[..3], want);
+        }
+        println!(
+            "4K selected -> FHD processing -> 4K copied: capture {:?}, scale/upload/copy {:?}",
+            capture, copy
+        );
+        drop(view);
+        assert!(layer(&d, id).is_none());
+    }
+
+    #[test]
+    #[ignore = "solo KWin virtual privado"]
+    fn virtual_advanced_scaling() {
+        use crate::scale::Filter;
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestAdvancedScale");
+        let input = Resolution {
+            width: 200,
+            height: 100,
+        };
+        let size = Resolution {
+            width: 400,
+            height: 200,
+        };
+        // Draw a distinguishable 2x2 logical image in the center of the own client.
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new().foreground(0xda7c11))
+            .unwrap()
+            .check()
+            .unwrap();
+        d.c.poly_fill_rectangle(
+            id,
+            gc,
+            &[
+                Rectangle {
+                    x: 90,
+                    y: 90,
+                    width: 2,
+                    height: 2,
+                },
+                Rectangle {
+                    x: 92,
+                    y: 92,
+                    width: 2,
+                    height: 2,
+                },
+            ],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        for (f, kernel) in [
+            (Filter::Scale2x, frost_render::scaling::Filter::Scale2x),
+            (Filter::Lanczos3, frost_render::scaling::Filter::Lanczos3),
+        ] {
+            let target = Target::focused(Display::connect().unwrap()).unwrap();
+            let mut session = crate::Live::start(
+                crate::live::Input::Window(Box::new(target)),
+                false,
+                false,
+                Plan::new(input, f, 8),
+            );
+            let t = Instant::now();
+            while session.stats().source == 0 {
+                assert!(!session.finished(), "{:?}", session.stats());
+                assert!(t.elapsed() < Duration::from_secs(2));
+                thread::sleep(Duration::from_millis(5));
+            }
+            let stats = session.stats();
+            assert_eq!(stats.effective_filter, Some(f));
+            assert_eq!(stats.output, Some(size));
+            let layer_id = layer(&d, id).unwrap();
+            let read = |window| {
+                d.c.get_image(
+                    ImageFormat::Z_PIXMAP,
+                    window,
+                    0,
+                    0,
+                    size.width,
+                    size.height,
+                    u32::MAX,
+                )
+                .unwrap()
+                .reply()
+                .unwrap()
+                .data
+            };
+            let rgb = read(id);
+            let mut source = Vec::with_capacity(input.pixels() * 3);
+            for y in 0..input.height as usize {
+                for x in 0..input.width as usize {
+                    let offset = (2 * y + 1) * size.width as usize * 4 + (2 * x + 1) * 4;
+                    source.extend_from_slice(&[rgb[offset + 2], rgb[offset + 1], rgb[offset]]);
+                }
+            }
+            let mut expected = vec![0; size.pixels() * 3];
+            frost_render::scaling::Plan::new(
+                (200, 100),
+                (400, 200),
+                kernel,
+                frost_render::scaling::Layout::Stretch,
+                0.,
+            )
+            .unwrap()
+            .render(&source, &mut expected)
+            .unwrap();
+            assert!(read(layer_id)
+                .chunks_exact(4)
+                .zip(expected.chunks_exact(3))
+                .all(|(a, b)| a[..3] == [b[2], b[1], b[0]]));
+            session.finish().unwrap();
+            assert!(layer(&d, id).is_none());
+            assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+        }
+        // Resize away from exact 2x and make sure no fake Scale2x gets silently applied.
+        d.c.configure_window(id, &ConfigureWindowAux::new().width(402u32))
+            .unwrap()
+            .check()
+            .unwrap();
+        thread::sleep(Duration::from_millis(250));
+        let target = Target::focused(Display::connect().unwrap()).unwrap();
+        let mut session = crate::Live::start(
+            crate::live::Input::Window(Box::new(target)),
+            false,
+            false,
+            Plan::new(input, Filter::Scale2x, 8),
+        );
+        let t = Instant::now();
+        while !session.finished() {
+            assert!(t.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.finish().unwrap_err().contains("Scale2x"));
+        assert!(layer(&d, id).is_none());
+        d.c.destroy_window(id).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "solo KWin virtual privado"]
+    fn virtual_identity() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestIdentity");
+        d.c.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"test-bin\0FrostExactClass\0",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let target = Target::focused(Display::connect().unwrap()).unwrap();
+        assert_eq!(
+            target.identity(),
+            Some((None, Some("FrostExactClass".into())))
+        );
+        let other = create(&d, "FrostTestIdentityOther");
+        assert!(target.identity().is_none());
+        assert!(layer(&d, id).is_none() && layer(&d, other).is_none());
+        d.c.destroy_window(other).unwrap().check().unwrap();
+        d.c.destroy_window(id).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "solo KWin virtual privado"]
+    fn virtual_overlay() {
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(
+            std::env::var("XDG_RUNTIME_DIR").unwrap(),
+            std::env::var("HOME").unwrap()
+        );
+        assert!(std::env::var("HOME")
+            .unwrap()
+            .starts_with("/tmp/frost-kwin."));
+        let d = Display::connect().unwrap();
+        let a = create(&d, "FrostTestA");
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, a);
+        let mut app = App::new();
+        app.update(Message::Start);
+        app.update(Message::Cancel);
+        app.update(Message::Tick(Instant::now() + frost_ui::DELAY));
+        assert!(app.focus.is_none() && app.live.is_none() && layer(&d, a).is_none());
+        app.update(Message::Hud(true));
+        app.update(Message::Start);
+        thread::sleep(Duration::from_secs(3));
+        app.update(Message::Tick(Instant::now()));
+        assert!(app.live.is_none() && layer(&d, a).is_none());
+        let id = create(&d, "FrostTestOwn");
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+        assert!(layer(&d, id).is_none());
+        // Deliberately stall GUI ticks past the deadline and focus C.
+        // Sampling at the next GUI refresh would choose C instead of B.
+        let end = app.countdown.unwrap().0 + frost_ui::DELAY;
+        thread::sleep((end + Duration::from_millis(200)).saturating_duration_since(Instant::now()));
+        let late = create(&d, "FrostTestLate");
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, late);
+        wait(&mut app, |a| a.live.is_some());
+        thread::sleep(Duration::from_millis(100));
+        assert!(layer(&d, late).is_none() && layer(&d, id).is_none() && layer(&d, a).is_none());
+        d.c.destroy_window(late).unwrap().check().unwrap();
+        wait(&mut app, |a| a.stats.source > 0);
+        assert!(layer(&d, a).is_none());
+        println!("A {a} at Start, B {id} at 5s, only B mapped");
+        d.c.destroy_window(a).unwrap().check().unwrap();
+        let overlay = layer(&d, id).unwrap();
+        let (x, y, w, h) = geometry(&d, id);
+        assert_eq!(geometry(&d, overlay), (x, y, w, h));
+        assert!(!d.windows(d.a._NET_CLIENT_LIST).unwrap().contains(&overlay));
+        assert!(
+            d.c.get_window_attributes(overlay)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .override_redirect
+        );
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+        assert!(d
+            .c
+            .shape_get_rectangles(overlay, SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .rectangles
+            .is_empty());
+        let pixel = |drawable, x, y| {
+            d.c.get_image(ImageFormat::Z_PIXMAP, drawable, x, y, 1, 1, u32::MAX)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .data[..3]
+                .to_vec()
+        };
+        assert_eq!(pixel(overlay, 8, 8), [244, 225, 135]);
+        assert_eq!(pixel(id, 8, 8), [0x56, 0x34, 0x12]);
+        thread::sleep(Duration::from_millis(120));
+        app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.stats.source, 1, "HUD leaked into source");
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new().foreground(0x203040))
+            .unwrap()
+            .check()
+            .unwrap();
+        for x in [20, 22, 24] {
+            d.c.poly_fill_rectangle(
+                id,
+                gc,
+                &[Rectangle {
+                    x,
+                    y: 150,
+                    width: 40,
+                    height: 30,
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            thread::sleep(Duration::from_millis(90));
+        }
+        wait(&mut app, |a| a.stats.generated > 0);
+        println!(
+            "overlay {overlay} geometry {:?}, HUD isolated, {:?}",
+            geometry(&d, overlay),
+            app.stats
+        );
+        let pointer = d.c.query_pointer(d.root).unwrap().reply().unwrap();
+        println!(
+            "pointer {} {} child {}",
+            pointer.root_x, pointer.root_y, pointer.child
+        );
+        assert_eq!(pointer.child, id);
+        let button = ButtonPressEvent {
+            response_type: BUTTON_PRESS_EVENT,
+            detail: 1,
+            sequence: 0,
+            time: 0,
+            root: d.root,
+            event: id,
+            child: 0,
+            root_x: pointer.root_x,
+            root_y: pointer.root_y,
+            event_x: 100,
+            event_y: 100,
+            state: 0u16.into(),
+            same_screen: true,
+        };
+        d.c.send_event(true, 0u32, EventMask::BUTTON_PRESS, button)
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut routed = false;
+        while let Some(event) = d.c.poll_for_event().unwrap() {
+            if let Event::ButtonPress(_) = event {
+                routed = true
+            }
+        }
+        println!("PointerWindow delivery {routed}");
+        assert!(routed);
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+        d.c.configure_window(
+            id,
+            &ConfigureWindowAux::new()
+                .x(120)
+                .y(180)
+                .width(460)
+                .height(240),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let moved = geometry(&d, id);
+        assert_ne!(moved.0, x);
+        assert_eq!((moved.2, moved.3), (460, 240));
+        assert_eq!(geometry(&d, layer(&d, id).unwrap()), moved);
+        println!("click-through OK; moved and resized {:?}", moved);
+        let popup = d.c.generate_id().unwrap();
+        d.c.create_window(
+            24,
+            popup,
+            d.root,
+            moved.0 + 10,
+            moved.1 + 10,
+            50,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            d.c.setup().roots[d.screen].root_visual,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        d.c.map_window(popup).unwrap().check().unwrap();
+        wait(&mut app, |_| layer(&d, id).is_none());
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+        d.c.destroy_window(popup).unwrap().check().unwrap();
+        wait(&mut app, |_| layer(&d, id).is_some());
+        println!("unfocused popup hide/restore OK");
+        let other = create(&d, "FrostTestFocus");
+        wait(&mut app, |_| layer(&d, id).is_none());
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, other);
+        assert!(layer(&d, other).is_none());
+        d.c.destroy_window(other).unwrap().check().unwrap();
+        wait(&mut app, |_| layer(&d, id).is_some());
+        app.update(Message::Stop);
+        wait(&mut app, |a| a.live.is_none() && layer(&d, id).is_none());
+        assert_eq!(geometry(&d, id), moved);
+        app.update(Message::Start);
+        finish_countdown(&mut app);
+        d.c.destroy_window(id).unwrap().check().unwrap();
+        wait(&mut app, |a| a.live.is_none() && layer(&d, id).is_none());
+        let own = create(&d, "Frost · Interpolación de ventana");
+        assert!(Target::focused(Display::connect().unwrap()).is_err());
+        assert!(layer(&d, own).is_none());
+        d.c.destroy_window(own).unwrap().check().unwrap();
+        let tiny = create(&d, "FrostTestTiny");
+        d.c.configure_window(tiny, &ConfigureWindowAux::new().width(100).height(50))
+            .unwrap()
+            .check()
+            .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(Target::focused(Display::connect().unwrap()).is_err());
+        assert!(layer(&d, tiny).is_none());
+        println!("focus hide/restore, stop, restart and close OK");
+    }
+
+    static COPIES: Mutex<Option<Vec<Instant>>> = Mutex::new(None);
+    pub(super) fn record_copy() -> bool {
+        let mut guard = COPIES.lock().unwrap();
+        if let Some(times) = guard.as_mut() {
+            times.push(Instant::now());
+            return times.len() <= 5;
+        }
+        true
+    }
+
+    #[test]
+    fn exact_window_class_hint() {
+        assert_eq!(
+            exact_class(b"game-bin\0GameClass\0").as_deref(),
+            Some("GameClass")
+        );
+        for malformed in [
+            b"game-bin\0GameClass".as_slice(),
+            b"game-bin\0GameClass\0extra\0",
+            b"\0GameClass\0",
+            b"game\0\x0aGameClass\0",
+            b"game\0\xff\0",
+        ] {
+            assert!(exact_class(malformed).is_none());
+        }
+    }
+    #[test]
+    fn duplicate_readback_skips_rgb_conversion_and_preserves_scratch() {
+        let res = Resolution {
+            width: 2,
+            height: 2,
+        };
+        let raw = [
+            10, 20, 30, 1, 40, 50, 60, 2, 70, 80, 90, 3, 100, 110, 120, 4,
+        ];
+        let previous = [30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100];
+        let mut scratch = vec![5; 12];
+        let ptr = scratch.as_ptr();
+        assert!(!decode_rgb_if_changed(
+            &raw,
+            res,
+            res,
+            &[0, 4],
+            Some(&previous),
+            &mut scratch
+        ));
+        assert_eq!(scratch, [5; 12]);
+        assert_eq!(scratch.as_ptr(), ptr);
+        let mut another = raw;
+        another[15] = 99; // X11 padding is not image content
+        assert!(!decode_rgb_if_changed(
+            &another,
+            res,
+            res,
+            &[0, 4],
+            Some(&previous),
+            &mut scratch
+        ));
+        another[2] = 31;
+        assert!(decode_rgb_if_changed(
+            &another,
+            res,
+            res,
+            &[0, 4],
+            Some(&previous),
+            &mut scratch
+        ));
+        assert_eq!(scratch[0], 31);
+        assert_eq!(scratch.as_ptr(), ptr);
+        let small = Resolution {
+            width: 1,
+            height: 1,
+        };
+        assert!(!decode_rgb_if_changed(
+            &raw,
+            res,
+            small,
+            &[4],
+            Some(&[120, 110, 100]),
+            &mut scratch
+        ));
+    }
+    #[test]
+    fn budget_bridge_keeps_baseline_unknown_until_real_copy_evidence() {
+        let mut options = GenerationOptions::new(GenerationMode::X2, 120);
+        options.policy = GenerationPolicy::MaximizeCopies;
+        let mut bridge = BudgetBridge::new(Some(options), true).unwrap();
+        assert!(bridge.baseline.is_none() && bridge.processed.is_none() && bridge.collecting());
+        let p = Pacer::default();
+        let req = bridge.request(&p, Instant::now(), 2);
+        assert!(req.inputs.estimated.is_none() && req.inputs.source_period.is_none());
+        options.baseline_copies_per_second = Some(50.);
+        assert!(BudgetBridge::new(Some(options), true).unwrap().collecting());
+        assert!(BudgetBridge::new(Some(options), false).unwrap().collecting());
+        let sample = |fps: f64, generated: u64| {
+            use frost_frame_stats::rolling::{Latency, Percentiles, Rate, Snapshot};
+            let real = (fps as u64).saturating_sub(generated);
+            let rate = |n: u64| Rate {
+                count: n as usize,
+                per_second: Some(n as f64),
+                complete: true,
+            };
+            Snapshot {
+                span: Duration::from_secs(1),
+                source: rate(real),
+                generated: rate(generated),
+                real_submitted: rate(real),
+                generated_submitted: rate(generated),
+                submitted: rate(fps as u64),
+                capture_to_submit: Latency {
+                    missing: 0,
+                    samples: Percentiles {
+                        samples: fps as usize,
+                        p50: Some(Duration::from_millis(2)),
+                        p95: Some(Duration::from_millis(2)),
+                        p99: Some(Duration::from_millis(2)),
+                    },
+                },
+                ..Default::default()
+            }
+        };
+        let secs = |n: u64| Duration::from_millis(n);
+        let mut tracker = Tracker::default();
+        let mut stats = Stats::default();
+        // 50 observed captures but only 48 successful original copies/s.
+        // Include the boundary at 2000 ms. It belongs to the next window.
+        for i in 0..=100 {
+            let at = secs(i * 20);
+            assert!(tracker.capture(at));
+            if i % 50 < 48 {
+                assert!(tracker.copy_original(at, at));
+            }
+            if i == 50 || i == 75 {
+                assert!(!bridge.sample(at, &mut tracker, &mut stats).unwrap());
+                assert!(bridge.collecting());
+                assert!(!bridge.sample(at, &mut tracker, &mut stats).unwrap());
+            }
+        }
+        assert!(bridge.sample(secs(2000), &mut tracker, &mut stats).unwrap());
+        assert!(stats.rolling.is_none());
+        assert!(!bridge.collecting());
+        assert_eq!(bridge.baseline.unwrap().fps, 48.);
+        assert_eq!(bridge.baseline.unwrap().metric, DeliveryMetric::SuccessfulCopies);
+        assert!(bridge.defer_direct());
+        assert!(!bridge.defer_direct());
+        // Baseline-only sample cannot suppress the initial active trial.
+        assert!(!bridge.observe(secs(2000), Some(sample(50., 0))));
+        assert!(bridge.processed.is_none());
+        bridge.report(
+            secs(2000),
+            frost_vulkan_demo::live_budget::LiveBudgetReport {
+                dispatched: true,
+                ..Default::default()
+            },
+        );
+        assert!(!bridge.observe(secs(2500), Some(sample(60., 10))));
+        assert!(bridge.processed.is_none());
+        assert!(!bridge.observe(secs(3000), Some(sample(80., 40))));
+        let actual = bridge.processed.unwrap();
+        assert_eq!(actual.fps, 80.);
+        assert_eq!(actual.latency_p95, Some(secs(2)));
+        assert_eq!(actual.metric, DeliveryMetric::SuccessfulCopies);
+        bridge.observe(secs(3500), Some(sample(60., 20)));
+        assert_eq!(bridge.processed.unwrap().serial, actual.serial);
+        bridge.report(
+            secs(3600),
+            frost_vulkan_demo::live_budget::LiveBudgetReport {
+                reason: Some(gpu::SkipReason::NoNetGain),
+                ..Default::default()
+            },
+        );
+        assert!(bridge.processed.is_none());
+        bridge.observe(secs(4000), Some(sample(50., 0)));
+        assert!(bridge.processed.is_none());
+    }
+    #[test]
+    fn cadence_batches_and_expires() {
+        let size = Resolution {
+            width: 2,
+            height: 2,
+        };
+        let options = GenerationOptions::new(GenerationMode::X4, 120);
+        let mut c = Cadenced::new(options, size).unwrap();
+        let mut stats = Stats::default();
+        let a = vec![0; 12];
+        let b = vec![100; 12];
+        c.ingest(
+            Duration::ZERO,
+            a,
+            |_, _, _, _| panic!("no pair"),
+            &mut stats,
+            None,
+            || Duration::ZERO,
+        )
+        .unwrap();
+        c.ingest(
+            Duration::from_millis(40),
+            b,
+            |_, _, f, _| {
+                assert_eq!(f, &[(1, 4), (1, 2), (3, 4)]);
+                Ok((
+                    f.iter()
+                        .map(|(n, d)| Outcome::Generated(vec![(100 * n / d) as u8; 12]))
+                        .collect(),
+                    1.,
+                ))
+            },
+            &mut stats,
+            None,
+            || Duration::from_millis(40),
+        )
+        .unwrap();
+        for (now, kind, v) in [
+            (50, Kind::Real, 0),
+            (60, Kind::Generated, 25),
+            (70, Kind::Generated, 50),
+            (80, Kind::Generated, 75),
+            (90, Kind::Real, 100),
+        ] {
+            let (got, _, rgb, _) = c.next(Duration::from_millis(now), &mut stats).unwrap();
+            assert_eq!(got, kind);
+            assert_eq!(rgb[0], v);
+            assert!(c.next(Duration::from_millis(now), &mut stats).is_none());
+        }
+        assert_eq!(
+            (stats.captured, stats.generated_ready, c.dropped()),
+            (2, 3, 0)
+        );
+        assert!(stats.physical_presented.is_none());
+    }
+
+    #[test]
+    fn cadence_rejects_non_window_and_bounds() {
+        assert!(GenerationOptions::new(GenerationMode::X3, 0)
+            .planner()
+            .is_none());
+        assert!(
+            GenerationOptions::new(GenerationMode::Adaptive { target_fps: 361 }, 240)
+                .planner()
+                .is_none()
+        );
+        assert!(crate::Live::start_with(
+            crate::live::Input::Pattern,
+            GenerationOptions::new(GenerationMode::X4, 120),
+            false,
+            Plan::native(Resolution::SD)
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[ignore = "private KWin virtual only, explicit Vulkan opt-in"]
+    fn virtual_advanced_cadence() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("FROST_OVERLAY_VK").as_deref(), Ok("1"));
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestAdvanced");
+        let size = Resolution::HD;
+        let (w, h) = (size.width, size.height);
+        d.c.configure_window(
+            id,
+            &ConfigureWindowAux::new()
+                .x(10)
+                .y(50)
+                .width(u32::from(w))
+                .height(u32::from(h)),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let pix = d.c.generate_id().unwrap();
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_pixmap(24, pix, id, w, h)
+            .unwrap()
+            .check()
+            .unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new().foreground(0xffffff))
+            .unwrap()
+            .check()
+            .unwrap();
+        for (mode, refresh, source) in [
+            (GenerationMode::X2, 60, 30),
+            (GenerationMode::X3, 90, 30),
+            (GenerationMode::X4, 120, 30),
+            (GenerationMode::Adaptive { target_fps: 60 }, 60, 24),
+        ] {
+            *COPIES.lock().unwrap() = Some(Vec::new());
+            let target = Target::focused(Display::connect().unwrap()).unwrap();
+            let mut session = crate::Live::start_with(
+                crate::live::Input::Window(Box::new(target)),
+                GenerationOptions::new(mode, refresh),
+                false,
+                Plan::native(size),
+            )
+            .unwrap();
+            let begin = Instant::now();
+            let count = source * 4;
+            for i in 0..count {
+                let deadline = begin + Duration::from_secs_f64(i as f64 / source as f64);
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                for (color, x, width) in [(0x123456, 0, w), (0xabcdef, 100 + i as i16 * 2, 200)] {
+                    d.c.change_gc(gc, &ChangeGCAux::new().foreground(color))
+                        .unwrap();
+                    d.c.poly_fill_rectangle(
+                        pix,
+                        gc,
+                        &[Rectangle {
+                            x,
+                            y: 0,
+                            width,
+                            height: h,
+                        }],
+                    )
+                    .unwrap();
+                }
+                d.c.copy_area(pix, id, gc, 0, 0, 0, 0, w, h)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                assert!(!session.finished(), "session ended {:?}", session.stats());
+            }
+            thread::sleep(Duration::from_millis(120));
+            let stop = Instant::now();
+            session.finish().unwrap();
+            let stats = session.stats();
+            let times = COPIES.lock().unwrap().take().unwrap();
+            assert!(times.len() > 10);
+            let seconds = times.last().unwrap().duration_since(times[0]).as_secs_f64();
+            println!("{mode:?} source={source} Hz actual copies/s={:.2}, emitted={count}, stop={:?}, {stats:?}",(times.len()-1) as f64/seconds,stop.elapsed());
+            assert_eq!(stats.presented, stats.source + stats.generated);
+            assert_eq!(stats.presented, times.len() as u64);
+            assert!(
+                stats.generated > 10
+                    && stats.generated_ready >= stats.generated
+                    && stats.distinct > 5
+            );
+            assert!(stats.source <= stats.captured && stats.physical_presented.is_none());
+            assert!(stats.gpu_ms > 0. && layer(&d, id).is_none());
+            assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+        }
+        d.c.free_pixmap(pix).unwrap().check().unwrap();
+        d.c.destroy_window(id).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "private KWin virtual only, explicit Vulkan opt-in"]
+    fn virtual_cadence() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        let vk = std::env::var("FROST_OVERLAY_VK").as_deref() == Ok("1");
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestCadence");
+        let mut app = App::new();
+        app.update(Message::Resolution(Resolution::HD));
+        if !vk {
+            app.update(Message::Generation(crate::OFF));
+        }
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new().foreground(0xFFFFFF))
+            .unwrap()
+            .check()
+            .unwrap();
+        for size in [Resolution::HD, Resolution::FHD, Scaler::CLIENT_LIMIT] {
+            *COPIES.lock().unwrap() = Some(Vec::new());
+            d.c.configure_window(
+                id,
+                &ConfigureWindowAux::new()
+                    .x(10)
+                    .y(50)
+                    .width(u32::from(size.width))
+                    .height(u32::from(size.height)),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            thread::sleep(Duration::from_millis(250));
+            let (x, y, w, h) = geometry(&d, id);
+            assert_eq!((w, h), (size.width, size.height));
+            app.update(Message::Start);
+            finish_countdown(&mut app);
+            let surface = layer(&d, id).unwrap();
+            assert_eq!(geometry(&d, surface), (x, y, w, h));
+            assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, id);
+            // Double buffer so the sampler never observes the clear between drawings.
+            let pix = d.c.generate_id().unwrap();
+            d.c.create_pixmap(24, pix, id, w, h)
+                .unwrap()
+                .check()
+                .unwrap();
+            let begin = Instant::now();
+            let n = if vk { 315 } else { 45 };
+            for i in 0..n {
+                let deadline = begin + Duration::from_secs_f64(i as f64 / 30.);
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                for (color, x, width) in [(0x123456, 0, w), (0xabcdef, 100 + (i % 200) * 4, 200)] {
+                    d.c.change_gc(gc, &ChangeGCAux::new().foreground(color))
+                        .unwrap();
+                    d.c.poly_fill_rectangle(
+                        pix,
+                        gc,
+                        &[Rectangle {
+                            x,
+                            y: 0,
+                            width,
+                            height: h,
+                        }],
+                    )
+                    .unwrap();
+                }
+                d.c.copy_area(pix, id, gc, 0, 0, 0, 0, w, h)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+                app.update(Message::Tick(Instant::now()));
+                assert!(app.live.is_some(), "{:?}", app.error);
+            }
+            let source_hz = (n - 1) as f64 / begin.elapsed().as_secs_f64();
+            // Drain the final frame but do not deliberately cross the static
+            // passthrough threshold before measuring the active output.
+            thread::sleep(Duration::from_millis(70));
+            app.update(Message::Tick(Instant::now()));
+            let output = app.stats.output;
+            let stop = Instant::now();
+            app.update(Message::Stop);
+            wait(&mut app, |a| a.live.is_none() && layer(&d, id).is_none());
+            let stopped = stop.elapsed();
+            assert_eq!(geometry(&d, id), (x, y, w, h));
+            d.c.free_pixmap(pix).unwrap().check().unwrap();
+            let stats = app.stats;
+            let times = COPIES.lock().unwrap().take().unwrap();
+            let mut deltas: Vec<_> = times
+                .windows(2)
+                .map(|p| (p[1] - p[0]).as_secs_f64() * 1000.)
+                .collect();
+            deltas.sort_by(f64::total_cmp);
+            let secs = (*times.last().unwrap() - times[0]).as_secs_f64();
+            println!("client={size} Vulkan={vk} emitted={n} Hz={source_hz:.2} duration={secs:.3} processed/s={:.2} copies/s={:.2} gap p50/p95={:.2}/{:.2}ms latency avg={:.2}ms stop={stopped:?} {stats:?}",(stats.source-1) as f64/secs,(times.len()-1) as f64/secs,deltas[deltas.len()/2],deltas[deltas.len()*95/100],stats.latency_total_ms/stats.source as f64);
+            assert_eq!(output, Some(size));
+            assert_eq!(stats.presented, stats.source + stats.generated);
+            assert_eq!(stats.presented, times.len() as u64);
+            assert!(stats.source > 10 && stopped < Duration::from_secs(2));
+            if vk {
+                assert!(stats.gpu_ms > 0. && stats.distinct > 0);
+            }
+        }
+    }
+}

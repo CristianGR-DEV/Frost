@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer InputPixels { uint8_t src[]; };
+layout(set=0,binding=1,std430) writeonly buffer OutputPixels { uint8_t dst[]; };
+layout(push_constant) uniform Params {
+    ivec2 inputSize;
+    ivec2 outputSize;
+    ivec2 origin;
+    ivec2 extent;
+    int linearMode;
+    int gain;
+} p;
+
+ivec3 loadRgb(ivec2 pos) {
+    ivec2 q=clamp(pos,ivec2(0),p.inputSize-1);
+    int k=3*(q.y*p.inputSize.x+q.x);
+    return ivec3(int(src[k]),int(src[k+1]),int(src[k+2]));
+}
+
+ivec3 scaled(ivec2 pos) {
+    ivec2 n=(2*clamp(pos,ivec2(0),p.extent-1)+1)*p.inputSize;
+    ivec2 d=2*p.extent;
+    if (p.linearMode==0) return loadRgb(n/d);
+    // Offset by one source pixel so division is floor even on the first edge.
+    n+=p.extent;
+    ivec2 base=n/d-1;
+    ivec2 f=((n%d)*256+p.extent)/d;
+    ivec3 a=loadRgb(base)*(256-f.x)+loadRgb(base+ivec2(1,0))*f.x;
+    ivec3 b=loadRgb(base+ivec2(0,1))*(256-f.x)+loadRgb(base+ivec2(1))*f.x;
+    return (a*(256-f.y)+b*f.y+32768)/65536;
+}
+
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(xy,p.outputSize))) return;
+    ivec2 q=xy-p.origin;
+    ivec3 value=ivec3(0);
+    if(all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,p.extent))) {
+        value=scaled(q);
+        if(p.gain!=0) {
+            ivec3 neighbors=scaled(q+ivec2(1,0))+scaled(q-ivec2(1,0))
+                          +scaled(q+ivec2(0,1))+scaled(q-ivec2(0,1));
+            value=clamp((64*value+p.gain*(4*value-neighbors)+32)/64,ivec3(0),ivec3(255));
+        }
+    }
+    int k=3*(xy.y*p.outputSize.x+xy.x);
+    dst[k]=uint8_t(value.r);
+    dst[k+1]=uint8_t(value.g);
+    dst[k+2]=uint8_t(value.b);
+}

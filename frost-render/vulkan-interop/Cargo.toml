@@ -1,0 +1,14 @@
+[package]
+name = "frost-vulkan-interop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+x11-prototype = ["dep:x11rb"]
+
+[dependencies]
+x11rb = { version = "=0.13.2", optional = true, features = ["dri3", "composite"] }

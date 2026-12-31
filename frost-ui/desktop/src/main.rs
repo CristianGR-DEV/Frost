@@ -1,0 +1,1578 @@
+mod cadence_ui;
+mod capture_status;
+mod diagnostics_ui;
+mod hotkey;
+mod profile_match;
+mod render_preferences;
+mod scale;
+mod settings;
+use scale::Plan;
+mod hud;
+mod hud_layout;
+mod live;
+mod overlay;
+mod parity_ui;
+#[cfg(test)]
+mod player;
+#[cfg(test)]
+mod portal;
+#[cfg(test)]
+mod stream;
+mod windows;
+use cadence_ui::{Launch, Rate, Selection};
+use iced::{Element, Size, Subscription, Theme};
+use live::{Live, Stats};
+use parity_ui as ui;
+use std::time::{Duration, Instant};
+
+fn main() -> iced::Result {
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        std::env::set_var("TOKIO_WORKER_THREADS", "2");
+    }
+    iced::application(App::boot, App::dispatch, App::view)
+        .title("Frost · Interpolación de ventana")
+        .window(iced::window::Settings {
+            size: Size::new(924., 668.),
+            min_size: Some(Size::new(824., 550.)),
+            ..Default::default()
+        })
+        .theme(|_: &App| Theme::Nord)
+        .subscription(App::subscription)
+        .run()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Resolution {
+    width: u16,
+    height: u16,
+}
+impl Resolution {
+    const SD: Self = Self {
+        width: 640,
+        height: 360,
+    };
+    const HD: Self = Self {
+        width: 1280,
+        height: 720,
+    };
+    const FHD: Self = Self {
+        width: 1920,
+        height: 1080,
+    };
+    fn pixels(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+}
+impl std::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} × {}", self.width, self.height)
+    }
+}
+
+const OFF: &str = "Desactivado";
+// IDs 0–1 are stable for existing profile files. Append only.
+const FG: [&str; 5] = [OFF, "Frost óptico", "Fijo ×3", "Fijo ×4", "Adaptativo"];
+// IDs 0–3 are stable for existing profile files. Append only.
+const SCALE: [&str; 6] = [
+    OFF,
+    "Vecino más cercano",
+    "Entero",
+    "Bilineal",
+    "Lanczos3 (CPU)",
+    "Scale2x (CPU)",
+];
+const MODE: [&str; 2] = ["Auto · hasta 2×", "Personalizado"];
+const SOURCE: [&str; 2] = ["Superponer · X11 / XWayland", "Demo · visor separado"];
+const METRICS: [&str; 12] = [
+    "Fuente capturada/s",
+    "Generados copiados/s",
+    "Copias X11 totales/s",
+    "Pares omitidos · sesión",
+    "Descartes conocidos · 1 s",
+    "GPU · lote p50",
+    "CPU",
+    "GPU",
+    "RAM",
+    "VRAM",
+    "GPU · temperatura edge",
+    "Captura a copia · p50",
+];
+
+#[derive(Clone)]
+struct Profile {
+    name: String,
+    program: String,
+    rule: profile_match::Rule,
+    automatic: bool,
+    fg: &'static str,
+    pace_limit: Rate,
+    adaptive_target: Rate,
+    generation_policy: live::GenerationPolicy,
+    scale: &'static str,
+    mode: &'static str,
+    factor: u8,
+    source: &'static str,
+    resolution: Resolution,
+    processing_percent: Option<u8>,
+    hud: bool,
+    hud_config: hud_layout::Config,
+    metrics: [bool; hud::COUNT],
+}
+impl Profile {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            program: String::new(),
+            rule: profile_match::Rule::Manual,
+            automatic: false,
+            fg: FG[1],
+            pace_limit: Rate::DEFAULT_LIMIT,
+            adaptive_target: Rate::DEFAULT_TARGET,
+            generation_policy: Default::default(),
+            scale: OFF,
+            mode: MODE[0],
+            factor: 8,
+            source: SOURCE[0],
+            resolution: Resolution::SD,
+            processing_percent: Some(50),
+            hud: false,
+            hud_config: hud_layout::Config {
+                preset: hud_layout::Preset::Off,
+                ..Default::default()
+            },
+            metrics: [true; hud::COUNT],
+        }
+    }
+    fn limit(&self) -> u8 {
+        Plan::limit(self.resolution) / self.step() * self.step()
+    }
+    fn normalize(&mut self) {
+        if self.scale == SCALE[5] {
+            // Scale2x has no arbitrary ratio. Window geometry is checked by
+            // the renderer; Demo's output bound is checked before starting.
+            self.factor = 8;
+            self.mode = MODE[0];
+        } else {
+            self.factor = self.factor.clamp(4, self.limit()) / self.step() * self.step();
+        }
+    }
+    fn plan(&self) -> Plan {
+        self.scaling().plan()
+    }
+    fn custom(&self) -> bool {
+        self.scale != OFF && self.scale != SCALE[5] && self.mode == MODE[1]
+    }
+    fn start_error(&self) -> Option<&'static str> {
+        self.generation_launch()
+            .err()
+            .or_else(|| self.scaling_error())
+    }
+    fn scaling_error(&self) -> Option<&'static str> {
+        if self.source == SOURCE[0]
+            && self.scale == SCALE[5]
+            && self.processing_percent.is_some_and(|q| q != 50)
+        {
+            return Some(
+                "Scale2x necesita Rápida (50%) y dimensiones pares para duplicar exactamente.",
+            );
+        }
+        if self.source == SOURCE[1] && self.scale == SCALE[5] {
+            let plan = self.plan();
+            if plan.output.width != plan.input.width * 2
+                || plan.output.height != plan.input.height * 2
+            {
+                return Some("Scale2x en el visor necesita 640 × 360 para ampliar 2× dentro del límite de 1080p.");
+            }
+        }
+        None
+    }
+    fn step(&self) -> u8 {
+        if self.scale == SCALE[2] {
+            4
+        } else {
+            1
+        }
+    }
+}
+struct App {
+    tab: ui::Tab,
+    focus_key: Option<ui::FocusKey>,
+    native_focus: Option<&'static str>,
+    diagnostics_open: bool,
+    baseline: Option<diagnostics_ui::Baseline>,
+    hud_details: bool,
+    reduced_motion: bool,
+    tab_transition: Option<Instant>,
+    transition_progress: f32,
+    shortcut: hotkey::State,
+    auto_pending: bool,
+    auto_active: bool,
+    focus: Option<overlay::Deadline>,
+    countdown: Option<(Instant, bool, bool, Plan)>,
+    pending_launch: Option<Launch>,
+    active_launch: Option<Launch>,
+    stopping: bool,
+    live: Option<Live>,
+    #[cfg(test)]
+    player: Option<std::sync::Arc<player::Player>>,
+    stats: Stats,
+    capture_freshness: capture_status::Freshness,
+    error: Option<String>,
+    verify: bool,
+    profiles: Vec<Profile>,
+    selected: usize,
+    removing: bool,
+    meter: hud::Meter,
+    store: settings::Store,
+}
+#[derive(Debug, Clone)]
+enum Message {
+    Tab(ui::Tab),
+    FocusCycle(bool),
+    FocusActivate,
+    FocusText(ui::TextField),
+    Diagnostics(bool),
+    HudDetails(bool),
+    SaveBaseline,
+    ClearBaseline,
+    ReduceMotion(bool),
+    Animate(Instant),
+    Shortcut((u64, hotkey::Signal)),
+    Authorize(bool),
+    Preferred(hotkey::Key),
+    Automatic(bool),
+    Rule(profile_match::Rule),
+    Panel(ui::Event),
+    Select(usize),
+    Add,
+    Name(String),
+    Program(String),
+    Confirm(bool),
+    Delete,
+    Generation(&'static str),
+    PaceLimit(Rate),
+    AdaptiveTarget(Rate),
+    Policy(live::GenerationPolicy),
+    Scale(&'static str),
+    Mode(&'static str),
+    Factor(u8),
+    Resolution(Resolution),
+    ProcessingPercent(u8),
+    Source(&'static str),
+    Hud(bool),
+    HudPreset(hud_layout::Preset),
+    HudPosition(hud_layout::Position),
+    HudScale(u16),
+    HudOpacity(u8),
+    HudMetric(hud_layout::MetricId, bool),
+    Metric(usize, bool),
+    Sample(Instant, hud::System),
+    Start,
+    Cancel,
+    Stop,
+    Tick(Instant),
+}
+
+// The overlay supplies advisory metadata only for the already-pinned
+// window. A None result means that the target lost focus or became invalid.
+type Identity = (Option<std::path::PathBuf>, Option<String>);
+type IdentityReader = fn(&overlay::Target) -> Option<Identity>;
+const IDENTITY_READER: Option<IdentityReader> = Some(overlay::Target::identity);
+
+impl App {
+    fn auto_requested(&self) -> bool {
+        self.selected == 0 && self.profiles[0].automatic && self.profiles[0].source == SOURCE[0]
+    }
+    fn resolve_profile(&mut self, identity: Option<Identity>) -> Result<(Launch, Plan), String> {
+        let (exe, class) = identity.ok_or("La ventana perdió el foco o dejó de ser válida.")?;
+        let rules = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.source == SOURCE[0])
+            .map(|(i, p)| (i, p.rule, p.program.as_str()));
+        self.selected = match profile_match::choose(rules, exe.as_deref(), class.as_deref()) {
+            profile_match::Choice::Match(index) => index,
+            profile_match::Choice::Global | profile_match::Choice::Ambiguous => 0,
+        };
+        self.auto_active = true;
+        let p = &self.profiles[self.selected];
+        Ok((p.generation_launch()?, p.plan()))
+    }
+    fn restore_profile(&mut self) {
+        if self.auto_active {
+            self.selected = 0;
+            self.removing = false;
+        }
+        self.auto_active = false;
+        self.auto_pending = false;
+    }
+}
+
+impl App {
+    fn new() -> Self {
+        let mut demo = Profile::new("Demo");
+        demo.fg = FG[1];
+        demo.scale = SCALE[3];
+        demo.mode = MODE[1];
+        demo.hud = true;
+        demo.hud_config.preset = hud_layout::Preset::Fps;
+        demo.source = SOURCE[1];
+        demo.processing_percent = None;
+        Self {
+            tab: ui::Tab::Home,
+            focus_key: None,
+            native_focus: None,
+            diagnostics_open: false,
+            baseline: None,
+            hud_details: false,
+            reduced_motion: false,
+            tab_transition: None,
+            transition_progress: 1.,
+            shortcut: Default::default(),
+            auto_pending: false,
+            auto_active: false,
+            focus: None,
+            countdown: None,
+            pending_launch: None,
+            active_launch: None,
+            stopping: false,
+            live: None,
+            #[cfg(test)]
+            player: None,
+            stats: Stats::default(),
+            capture_freshness: Default::default(),
+            error: None,
+            verify: false,
+            profiles: vec![Profile::new("Global"), demo],
+            selected: 0,
+            removing: false,
+            meter: hud::Meter::new(),
+            store: settings::Store::default(),
+        }
+    }
+    fn hud_frame_state(&self) -> hud_layout::FrameState {
+        use hud_layout::FrameState::*;
+        if self.stopping || self.capture_freshness.stale() {
+            Paused
+        } else if self.live.is_none() {
+            if self.countdown.is_some() {
+                Waiting
+            } else {
+                Idle
+            }
+        } else if matches!(self.stats.health, live::CaptureHealth::Live) {
+            Live
+        } else if matches!(self.stats.health, live::CaptureHealth::Waiting) {
+            Waiting
+        } else {
+            Paused
+        }
+    }
+    fn panel(&self, res: Resolution, _fg: bool) -> Option<std::sync::Arc<hud::Panel>> {
+        let p = &self.profiles[self.selected];
+        if !p.hud || self.verify {
+            return None;
+        }
+        self.meter
+            .panel(res, p.hud_config, self.stats, self.hud_frame_state())
+    }
+    fn publish_hud(&self) {
+        if let Some(live) = &self.live {
+            let panel = self.panel(
+                self.stats.output.unwrap_or(live.plan.output),
+                live.interpolate,
+            );
+            *live.overlay.lock().unwrap() = panel;
+        }
+    }
+    fn boot() -> (Self, iced::Task<Message>) {
+        let mut app = Self::new();
+        let flag = std::env::args().nth(1);
+        if matches!(flag.as_deref(), Some("--prueba" | "--prueba-720")) {
+            if flag.as_deref() == Some("--prueba-720") {
+                app.profiles[1].resolution = Resolution::HD;
+            }
+            app.profiles[1].scale = OFF;
+            app.verify = true;
+            app.selected = 1;
+            return (app, iced::Task::done(Message::Start));
+        }
+        app.load_settings(settings::path());
+        (app, iced::Task::none())
+    }
+    fn dispatch(&mut self, message: Message) -> iced::Task<Message> {
+        self.update(message);
+        if self.verify {
+            if let Some(error) = &self.error {
+                panic!("{error}")
+            }
+            if self.stats.source >= 40 {
+                self.update(Message::Stop);
+                let stats = self.stats;
+                assert_eq!(stats.generated + 1, stats.source);
+                assert_eq!(stats.presented, stats.generated + stats.source);
+                println!("Comprobación de salida correcta {stats:?}");
+                return iced::exit();
+            }
+            if self.live.is_none() && self.countdown.is_none() {
+                panic!("Captura interrumpida")
+            }
+        }
+        if let Some(id) = self.native_focus.take() {
+            return iced::widget::operation::focus(id);
+        }
+        iced::Task::none()
+    }
+    fn subscription(&self) -> Subscription<Message> {
+        // Iced's timer stream samples sysfs/procfs independently of playback.
+        let system = iced::time::every(Duration::from_millis(hud::PERIOD_MS))
+            .map(|now| Message::Sample(now, hud::System::local()));
+        let animate = if self.tab_transition.is_some() && !self.reduced_motion {
+            iced::time::every(Duration::from_millis(16)).map(Message::Animate)
+        } else {
+            Subscription::none()
+        };
+        let system = Subscription::batch([
+            system,
+            self.shortcut.subscription().map(Message::Shortcut),
+            ui::shortcuts().map(Message::Panel),
+            animate,
+        ]);
+        if self.countdown.is_some() || self.live.is_some() {
+            Subscription::batch([
+                system,
+                iced::time::every(Duration::from_millis(100)).map(Message::Tick),
+            ])
+        } else {
+            system
+        }
+    }
+    fn set_tab(&mut self, tab: ui::Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        if self.reduced_motion {
+            self.tab_transition = None;
+            self.transition_progress = 1.;
+        } else {
+            self.tab_transition = Some(Instant::now());
+            self.transition_progress = 0.;
+        }
+    }
+    fn current_baseline(&self) -> Option<diagnostics_ui::Baseline> {
+        let live = self.live.as_ref()?;
+        diagnostics_ui::baseline(
+            self.stats,
+            live.attached,
+            live.interpolate,
+            self.stopping || self.capture_freshness.stale(),
+            self.stats.processing?,
+        )
+    }
+    fn update(&mut self, message: Message) {
+        let save = matches!(
+            message,
+            Message::Preferred(_)
+                | Message::Automatic(_)
+                | Message::Rule(_)
+                | Message::Add
+                | Message::Select(_)
+                | Message::Name(_)
+                | Message::Program(_)
+                | Message::Delete
+                | Message::Generation(_)
+                | Message::PaceLimit(_)
+                | Message::AdaptiveTarget(_)
+                | Message::Policy(_)
+                | Message::Scale(_)
+                | Message::Mode(_)
+                | Message::Factor(_)
+                | Message::Resolution(_)
+                | Message::ProcessingPercent(_)
+                | Message::Source(_)
+                | Message::Hud(_)
+                | Message::HudPreset(_)
+                | Message::HudPosition(_)
+                | Message::HudScale(_)
+                | Message::HudOpacity(_)
+                | Message::HudMetric(..)
+                | Message::Metric(..)
+        );
+        let publish = matches!(
+            message,
+            Message::Hud(_)
+                | Message::HudPreset(_)
+                | Message::HudPosition(_)
+                | Message::HudScale(_)
+                | Message::HudOpacity(_)
+                | Message::HudMetric(..)
+                | Message::Metric(..)
+                | Message::Sample(..)
+                | Message::Select(_)
+                | Message::Add
+                | Message::Delete
+        );
+        // An explicit choice during the delay wins without changing the target.
+        if matches!(
+            message,
+            Message::Select(_) | Message::Add | Message::Delete | Message::Automatic(false)
+        ) {
+            self.auto_pending = false;
+            self.auto_active = false;
+        }
+        let automatic = self.auto_requested() && IDENTITY_READER.is_some();
+        let p = &mut self.profiles[self.selected];
+        match message {
+            Message::Tab(tab) => self.set_tab(tab),
+            Message::FocusCycle(reverse) => {
+                let items = self.ui_snapshot().focus_items();
+                if !items.is_empty() {
+                    let n = items.len();
+                    let current = self
+                        .focus_key
+                        .and_then(|key| items.iter().position(|(id, _)| *id == key));
+                    let next = if reverse {
+                        current.map_or(n - 1, |i| (i + n - 1) % n)
+                    } else {
+                        current.map_or(0, |i| (i + 1) % n)
+                    };
+                    let key = items[next].0;
+                    self.focus_key = Some(key);
+                    self.native_focus = Some(match key {
+                        ui::FocusKey::Text(field) => field.id(),
+                        _ => "frost-no-text-focus",
+                    });
+                }
+            }
+            Message::FocusActivate => {
+                if let Some(key) = self.focus_key {
+                    if let Some((_, event)) = self
+                        .ui_snapshot()
+                        .focus_items()
+                        .into_iter()
+                        .find(|(id, _)| *id == key)
+                    {
+                        if let Some(action) = self.panel_message(event) {
+                            self.update(action);
+                        }
+                    }
+                }
+                return;
+            }
+            Message::FocusText(field) => self.native_focus = Some(field.id()),
+            Message::Diagnostics(open) => self.diagnostics_open = open,
+            Message::HudDetails(open) => self.hud_details = open,
+            Message::SaveBaseline => {
+                if let Some(baseline) = self.current_baseline() {
+                    self.baseline = Some(baseline);
+                }
+            }
+            Message::ClearBaseline => self.baseline = None,
+            Message::ReduceMotion(value) => {
+                self.reduced_motion = value;
+                if value {
+                    self.tab_transition = None;
+                    self.transition_progress = 1.;
+                }
+            }
+            Message::Animate(now) => {
+                if let Some(start) = self.tab_transition {
+                    self.transition_progress =
+                        (now.saturating_duration_since(start).as_secs_f32() / 0.14).min(1.);
+                    if self.transition_progress >= 1. {
+                        self.tab_transition = None;
+                    }
+                }
+            }
+            Message::Preferred(key) => {
+                if !self.shortcut.requested {
+                    self.shortcut.key = key;
+                    self.shortcut.status = None;
+                }
+            }
+            Message::Authorize(enable) => self.shortcut.enable(enable),
+            Message::Shortcut((epoch, signal)) => {
+                if self.shortcut.accept(epoch, signal) {
+                    self.update(Message::Panel(ui::Event::Primary));
+                }
+                return;
+            }
+            Message::Panel(event) => {
+                if !matches!(
+                    &event,
+                    ui::Event::FocusCycle(_)
+                        | ui::Event::FocusActivate
+                        | ui::Event::FocusText(_)
+                        | ui::Event::Name(_)
+                        | ui::Event::Program(_)
+                ) {
+                    self.focus_key = None;
+                    self.native_focus = Some("frost-no-text-focus");
+                }
+                if let Some(action) = self.panel_message(event) {
+                    self.update(action);
+                }
+                return;
+            }
+            Message::Automatic(v) => self.profiles[0].automatic = v,
+            Message::Rule(rule) => {
+                if self.selected >= 2 {
+                    p.rule = rule;
+                }
+            }
+            Message::Select(i) => {
+                self.selected = i;
+                self.removing = false;
+            }
+            Message::Add => {
+                if self.profiles.len() >= settings::LIMIT {
+                    return;
+                }
+                self.selected = self.profiles.len();
+                self.profiles.push(Profile::new("Nuevo perfil"));
+                self.removing = false;
+                self.set_tab(ui::Tab::Profiles);
+            }
+            Message::Name(s) => {
+                if self.selected >= 2 {
+                    p.name = s.chars().take(40).collect()
+                }
+            }
+            Message::Program(s) => {
+                if self.selected >= 2 {
+                    p.program = s.chars().take(1024).collect()
+                }
+            }
+            Message::Confirm(value) => self.removing = value,
+            Message::Delete => {
+                if self.selected >= 2 && self.removing {
+                    self.profiles.remove(self.selected);
+                    self.selected = 0;
+                    self.removing = false;
+                }
+            }
+            Message::Generation(v) => p.fg = v,
+            Message::PaceLimit(v) => p.pace_limit = v,
+            Message::AdaptiveTarget(v) => p.adaptive_target = v,
+            Message::Policy(v) => p.generation_policy = v,
+            Message::Scale(v) => {
+                p.scale = v;
+                p.normalize();
+            }
+            Message::Mode(v) => {
+                if p.scale != OFF && p.scale != SCALE[5] {
+                    p.mode = v
+                }
+            }
+            Message::Factor(v) => {
+                if p.custom() {
+                    p.factor = v;
+                    p.normalize();
+                }
+            }
+            Message::Resolution(v) => {
+                p.resolution = v;
+                p.processing_percent = None;
+                p.normalize();
+            }
+            Message::ProcessingPercent(percent) => {
+                if [50, 67, 75, 85, 100].contains(&percent) {
+                    p.processing_percent = Some(percent);
+                }
+                p.normalize();
+            }
+            Message::Source(v) => {
+                p.source = v;
+                p.normalize();
+            }
+            Message::Hud(v) => {
+                p.hud = v;
+                p.hud_config.preset = if v {
+                    hud_layout::Preset::Fps
+                } else {
+                    hud_layout::Preset::Off
+                };
+            }
+            Message::HudPreset(v) => {
+                p.hud_config.preset = v;
+                p.hud = v != hud_layout::Preset::Off;
+            }
+            Message::HudPosition(v) => p.hud_config.position = v,
+            Message::HudScale(v) => p.hud_config.scale_percent = v.clamp(65, 200),
+            Message::HudOpacity(v) => p.hud_config.opacity_percent = v.clamp(20, 100),
+            Message::HudMetric(id, v) => p.hud_config.custom.set(id, v),
+            Message::Metric(i, v) => p.metrics[i] = v,
+            Message::Sample(now, sample) => {
+                if let Some(live) = &self.live {
+                    self.stats = live.stats();
+                    if live.attached {
+                        self.capture_freshness.observe(now, self.stats);
+                    }
+                }
+                self.meter.update(sample, now, self.stats);
+                if self.live.is_some() {
+                    let state = self.hud_frame_state();
+                    self.meter.push_history(self.stats, state);
+                }
+            }
+            Message::Start if !self.stopping && self.live.is_none() && self.countdown.is_none() => {
+                if let Some(reason) = p.start_error() {
+                    self.error = Some(reason.into());
+                    return;
+                }
+                let launch = if self.verify {
+                    Launch::Legacy { interpolate: true }
+                } else {
+                    match p.generation_launch() {
+                        Ok(launch) => launch,
+                        Err(reason) => {
+                            self.error = Some(reason.into());
+                            return;
+                        }
+                    }
+                };
+                let start = Instant::now();
+                let demo = self.verify || p.source == SOURCE[1];
+                self.auto_pending = automatic && !demo;
+                self.focus = (!demo).then(|| overlay::Deadline::new(start + frost_ui::DELAY));
+                self.stats = Stats::default();
+                self.capture_freshness.reset();
+                self.meter.reset();
+                self.error = None;
+                self.pending_launch = Some(launch);
+                self.active_launch = None;
+                self.countdown = Some((start, demo, launch.interpolate(), p.plan()));
+            }
+            Message::Start => {}
+            Message::Cancel | Message::Stop => {
+                self.countdown = None;
+                self.pending_launch = None;
+                self.capture_freshness.reset();
+                self.focus = None;
+                if let Some(live) = &self.live {
+                    live.request_stop();
+                    // The validation-only CLI owns its synthetic demo and
+                    // expects final counters synchronously, unlike the UI.
+                    if self.verify {
+                        let mut live = self.live.take().unwrap();
+                        live.finish().unwrap();
+                        self.stats = live.stats();
+                        self.active_launch = None;
+                        self.restore_profile();
+                        self.stopping = false;
+                    } else {
+                        // Retain ownership until the motor exits. Never join
+                        // a potentially blocked capture/GPU worker in an UI
+                        // event handler; Tick polls and joins a finished one.
+                        self.stopping = true;
+                    }
+                } else {
+                    self.active_launch = None;
+                    self.stopping = false;
+                    self.restore_profile();
+                }
+            }
+            Message::Tick(now) => {
+                if let Some((start, demo, fg, mut plan)) = self.countdown {
+                    if now.duration_since(start) >= frost_ui::DELAY {
+                        let mut launch = self
+                            .pending_launch
+                            .unwrap_or(Launch::Legacy { interpolate: fg });
+                        let input = if demo {
+                            live::Input::Pattern
+                        } else {
+                            let Some(result) =
+                                self.focus.as_ref().and_then(overlay::Deadline::poll)
+                            else {
+                                return;
+                            };
+                            self.focus = None;
+                            match result {
+                                Ok(t) => {
+                                    if std::mem::take(&mut self.auto_pending) {
+                                        match self.resolve_profile(
+                                            IDENTITY_READER.and_then(|read| read(&t)),
+                                        ) {
+                                            Ok(pair) => (launch, plan) = pair,
+                                            Err(reason) => {
+                                                self.countdown = None;
+                                                self.pending_launch = None;
+                                                self.restore_profile();
+                                                self.error = Some(reason);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    live::Input::Window(Box::new(t))
+                                }
+                                Err(error) => {
+                                    self.auto_pending = false;
+                                    self.countdown = None;
+                                    self.pending_launch = None;
+                                    self.error = Some(error);
+                                    return;
+                                }
+                            }
+                        };
+                        self.countdown = None;
+                        self.pending_launch = None;
+                        #[cfg(test)]
+                        let input = self
+                            .player
+                            .clone()
+                            .map(live::Input::Player)
+                            .unwrap_or(input);
+                        let result = match launch {
+                            Launch::Legacy { interpolate } => {
+                                Ok(Live::start(input, interpolate, self.verify, plan))
+                            }
+                            Launch::Paced(options) => {
+                                Live::start_with(input, options, self.verify, plan)
+                            }
+                        };
+                        match result {
+                            Ok(live) => {
+                                self.active_launch = Some(launch);
+                                self.live = Some(live);
+                                self.publish_hud();
+                            }
+                            Err(reason) => {
+                                self.error = Some(reason);
+                                self.active_launch = None;
+                                self.restore_profile();
+                            }
+                        }
+                    }
+                }
+                if let Some(live) = &mut self.live {
+                    self.stats = live.stats();
+                    if live.attached {
+                        self.capture_freshness.observe(now, self.stats);
+                    }
+                    if live.finished() {
+                        self.error = live.finish().err();
+                        self.stats = live.stats();
+                        self.live = None;
+                        self.active_launch = None;
+                        self.stopping = false;
+                        self.capture_freshness.reset();
+                        self.restore_profile();
+                    }
+                }
+            }
+        }
+        if save {
+            self.store.save(
+                self.shortcut.key,
+                &self.profiles,
+                if self.auto_active { 0 } else { self.selected },
+            );
+        }
+        if publish {
+            self.publish_hud();
+        }
+    }
+
+    fn ui_snapshot(&self) -> ui::Snapshot {
+        let p = &self.profiles[self.selected];
+        let mut capture_detail = None;
+        let session = if self.stopping {
+            capture_detail = Some("Retirada solicitada. Frost está liberando la captura; espera antes de iniciar otra. Si tarda, puedes cerrar Frost sin cerrar el juego.".into());
+            ui::Session::Stopping
+        } else if let Some((start, demo, _, _)) = self.countdown {
+            ui::Session::Waiting {
+                remaining: frost_ui::DELAY
+                    .as_secs()
+                    .saturating_sub(start.elapsed().as_secs()),
+                demo,
+            }
+        } else if let Some(live) = &self.live {
+            if live.attached {
+                let (session, detail) =
+                    capture_status::from_stats(self.stats, self.capture_freshness.stale());
+                capture_detail = detail;
+                session
+            } else {
+                let status = match self.stats.output {
+                    Some(res) if res != live.plan.output => {
+                        format!("Sin escalar · {res} (límite de salida)")
+                    }
+                    _ => format!("Visor · {}", live.plan.output),
+                };
+                ui::Session::Running(status)
+            }
+        } else if let Some(error) = &self.error {
+            capture_detail = Some(error.chars().take(180).collect());
+            ui::Session::Failed(error.chars().take(80).collect())
+        } else {
+            ui::Session::Idle
+        };
+        let capture_suspended =
+            matches!(session, ui::Session::Suspended(_) | ui::Session::Stopping);
+        let filter = match p.scale {
+            v if v == SCALE[1] => ui::Filter::Nearest,
+            v if v == SCALE[2] => ui::Filter::Integer,
+            v if v == SCALE[3] => ui::Filter::Bilinear,
+            v if v == SCALE[4] => ui::Filter::Lanczos3,
+            v if v == SCALE[5] => ui::Filter::Scale2x,
+            _ if p.source == SOURCE[0] => ui::Filter::AutoFit,
+            _ => ui::Filter::Off,
+        };
+        let live = self.live.as_ref();
+        let diagnostics = self
+            .diagnostics_open
+            .then(|| diagnostics_ui::details(self.stats, live.is_some(), capture_suspended));
+        let comparison = self.diagnostics_open.then(|| {
+            diagnostics_ui::comparison(
+                self.baseline,
+                self.stats,
+                live.is_some_and(|l| l.attached),
+                live.is_some_and(|l| l.interpolate),
+                capture_suspended,
+                self.stats.processing,
+            )
+        });
+        ui::Snapshot {
+            tab: self.tab,
+            focus: self.focus_key,
+            diagnostics_open: self.diagnostics_open,
+            diagnostics,
+            comparison,
+            baseline_saved: self.baseline.is_some(),
+            can_save_baseline: self.current_baseline().is_some(),
+            hud_details: self.hud_details,
+            reduced_motion: self.reduced_motion,
+            transition_progress: self.transition_progress,
+            shortcut: self.shortcut.clone(),
+            profiles: self.profiles.iter().map(|p| p.name.clone()).collect(),
+            selected: self.selected,
+            program: p.program.clone(),
+            confirming: self.removing,
+            storage: self.store.status(),
+            rule: p.rule,
+            automatic: self.profiles[0].automatic,
+            available: IDENTITY_READER.is_some(),
+            can_add: self.profiles.len() < settings::LIMIT,
+            output: if p.source == SOURCE[1] {
+                ui::Output::Demo
+            } else {
+                ui::Output::Window
+            },
+            generation: match p.generation() {
+                Selection::Off => ui::Generation::Off,
+                Selection::X2 => ui::Generation::Optical,
+                Selection::X3 => ui::Generation::X3,
+                Selection::X4 => ui::Generation::X4,
+                Selection::Adaptive => ui::Generation::Adaptive,
+            },
+            pace_limit: p.pace_limit,
+            adaptive_target: p.adaptive_target,
+            generation_policy: p.generation_policy,
+            active_mode: self.active_launch.map(Launch::label),
+            capture_detail,
+            input: if p.source == SOURCE[1] {
+                if p.resolution == Resolution::HD {
+                    ui::Input::Hd
+                } else {
+                    ui::Input::Small
+                }
+            } else {
+                match p.processing_percent {
+                    Some(100) => ui::Input::Native,
+                    Some(85) => ui::Input::Ultra,
+                    Some(75) => ui::Input::Quality,
+                    Some(67) => ui::Input::Balanced,
+                    Some(50) => ui::Input::Fast,
+                    _ if p.resolution == Resolution::HD => ui::Input::Hd,
+                    _ => ui::Input::Small,
+                }
+            },
+            effective_processing: self
+                .live
+                .as_ref()
+                .and(self.stats.processing)
+                .map(|res| res.to_string()),
+            processing_limit: if cfg!(feature = "large-output-experimental") {
+                if p.generation() == Selection::Off {
+                    "Salida experimental: monitor activo y memoria disponible.".into()
+                } else {
+                    "FG experimental según GPU y memoria. Salida según monitor y transporte.".into()
+                }
+            } else {
+                format!(
+                    "Límite actual del motor: {}.",
+                    crate::scale::Scaler::CLIENT_LIMIT
+                )
+            },
+            large_output: cfg!(feature = "large-output-experimental"),
+            effective_capture: self
+                .live
+                .as_ref()
+                .and(self.stats.capture_size)
+                .map(|res| res.to_string()),
+            effective_output: self
+                .live
+                .as_ref()
+                .and(self.stats.output)
+                .map(|res| res.to_string()),
+            filter,
+            size: if p.mode == MODE[1] {
+                ui::SizeMode::Custom
+            } else {
+                ui::SizeMode::Auto
+            },
+            quarters: p.factor,
+            max_quarters: p.limit(),
+            planned_output: p.plan().output.to_string(),
+            effective_filter: self
+                .live
+                .as_ref()
+                .and(self.stats.effective_filter)
+                .map(|filter| filter.to_string()),
+            start_error: p.start_error(),
+            scaling_error: p.scaling_error(),
+            hud: p.hud,
+            hud_config: p.hud_config,
+            metrics: METRICS
+                .iter()
+                .enumerate()
+                .map(|(i, label)| ui::Metric {
+                    label: (*label).into(),
+                    enabled: p.metrics[i],
+                    value: Some(if capture_suspended && matches!(i, 0..=5 | 11) {
+                        "En pausa".into()
+                    } else {
+                        self.meter.value(
+                            i,
+                            self.stats,
+                            self.live.is_some(),
+                            self.live.as_ref().is_some_and(|l| l.interpolate),
+                        )
+                    }),
+                })
+                .collect(),
+            session,
+        }
+    }
+
+    fn panel_message(&self, event: ui::Event) -> Option<Message> {
+        use ui::Event as E;
+        Some(match event {
+            E::Primary | E::Escape => {
+                if self.removing && event == E::Escape {
+                    return Some(Message::Confirm(false));
+                }
+                match self.ui_snapshot().action(&event)? {
+                    ui::Action::Start => Message::Start,
+                    ui::Action::Cancel => Message::Cancel,
+                    ui::Action::Stop => Message::Stop,
+                }
+            }
+            E::Tab(v) => Message::Tab(v),
+            E::FocusCycle(v) => Message::FocusCycle(v),
+            E::FocusActivate => Message::FocusActivate,
+            E::FocusText(v) => Message::FocusText(v),
+            E::Diagnostics(v) => Message::Diagnostics(v),
+            E::HudDetails(v) => Message::HudDetails(v),
+            E::SaveBaseline => Message::SaveBaseline,
+            E::ClearBaseline => Message::ClearBaseline,
+            E::ReduceMotion(v) => Message::ReduceMotion(v),
+            E::Authorize(v) => Message::Authorize(v),
+            E::Preferred(v) => Message::Preferred(v),
+            E::Rule(v) => Message::Rule(v),
+            E::Automatic(v) => Message::Automatic(v),
+            E::NextProfile => Message::Select((self.selected + 1) % self.profiles.len()),
+            E::Select(i) => Message::Select(i),
+            E::Add => Message::Add,
+            E::Name(v) => Message::Name(v),
+            E::Program(v) => Message::Program(v),
+            E::Confirm(v) => Message::Confirm(v),
+            E::Delete => Message::Delete,
+            E::Output(v) => Message::Source(match v {
+                ui::Output::Window => SOURCE[0],
+                ui::Output::Demo => SOURCE[1],
+            }),
+            E::Generation(v) => Message::Generation(match v {
+                ui::Generation::Off => OFF,
+                ui::Generation::Optical => FG[1],
+                ui::Generation::X3 => FG[2],
+                ui::Generation::X4 => FG[3],
+                ui::Generation::Adaptive => FG[4],
+            }),
+            E::PaceLimit(v) => Message::PaceLimit(v),
+            E::AdaptiveTarget(v) => Message::AdaptiveTarget(v),
+            E::Policy(v) => Message::Policy(v),
+            E::Filter(v) => Message::Scale(match v {
+                ui::Filter::Off | ui::Filter::AutoFit => OFF,
+                ui::Filter::Nearest => SCALE[1],
+                ui::Filter::Integer => SCALE[2],
+                ui::Filter::Bilinear => SCALE[3],
+                ui::Filter::Lanczos3 => SCALE[4],
+                ui::Filter::Scale2x => SCALE[5],
+            }),
+            E::Size(v) => Message::Mode(match v {
+                ui::SizeMode::Auto => MODE[0],
+                ui::SizeMode::Custom => MODE[1],
+            }),
+            E::Input(v) => match v {
+                ui::Input::Native => Message::ProcessingPercent(100),
+                ui::Input::Ultra => Message::ProcessingPercent(85),
+                ui::Input::Quality => Message::ProcessingPercent(75),
+                ui::Input::Balanced => Message::ProcessingPercent(67),
+                ui::Input::Fast => Message::ProcessingPercent(50),
+                ui::Input::Small => Message::Resolution(Resolution::SD),
+                ui::Input::Hd => Message::Resolution(Resolution::HD),
+            },
+            E::Factor(q) => Message::Factor(q),
+            E::Hud(v) => Message::Hud(v),
+            E::HudPreset(v) => Message::HudPreset(v),
+            E::HudPosition(v) => Message::HudPosition(v),
+            E::HudScale(v) => Message::HudScale(v),
+            E::HudOpacity(v) => Message::HudOpacity(v),
+            E::HudMetric(id, v) => Message::HudMetric(id, v),
+            E::Metric(i, v) => Message::Metric(i, v),
+        })
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        ui::view(self.ui_snapshot()).map(Message::Panel)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_does_not_block_ui_or_allow_overlapping_sessions() {
+        let mut a = App::new();
+        a.update(Message::Select(1)); // Next Start may arm Demo, never capture here.
+        let (live, release) = Live::blocked_worker_for_test();
+        a.live = Some(live);
+        a.active_launch = Some(Launch::Legacy { interpolate: true });
+        let before = Instant::now();
+        a.update(Message::Stop);
+        assert!(before.elapsed() < Duration::from_secs(1));
+        assert!(a.stopping && a.live.is_some());
+        assert!(!a.live.as_ref().unwrap().finished());
+        assert_eq!(a.ui_snapshot().session, ui::Session::Stopping);
+        assert!(a.panel_message(ui::Event::Primary).is_none());
+        assert!(matches!(
+            a.panel_message(ui::Event::Escape),
+            Some(Message::Stop)
+        ));
+        a.update(Message::Start);
+        a.update(Message::Tick(Instant::now()));
+        assert!(a.countdown.is_none() && a.stopping);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while a.live.is_some() && Instant::now() < deadline {
+            a.update(Message::Tick(Instant::now()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a.live.is_none() && !a.stopping && a.error.is_none());
+        assert!(matches!(a.ui_snapshot().session, ui::Session::Idle));
+        a.update(Message::Start);
+        assert!(a.countdown.is_some());
+        a.update(Message::Cancel);
+    }
+
+    #[test]
+    fn hotkey_routes_once_without_opening_a_portal_or_capturing() {
+        let mut a = App::new();
+        a.update(Message::Select(1)); // Demo snapshots its own source.
+        a.update(Message::Authorize(true));
+        assert!(a.shortcut.requested);
+        assert!(a.countdown.is_none());
+        a.update(Message::Shortcut((1, hotkey::Signal::Down)));
+        assert!(a.countdown.is_none()); // Before permission, never start.
+        a.update(Message::Shortcut((1, hotkey::Signal::Bound("Test".into()))));
+        a.update(Message::Shortcut((1, hotkey::Signal::Down)));
+        assert!(a.countdown.is_some() && a.focus.is_none());
+        a.update(Message::Shortcut((1, hotkey::Signal::Down)));
+        assert!(a.countdown.is_some()); // Holding the chord must not cancel.
+        a.update(Message::Shortcut((1, hotkey::Signal::Up)));
+        a.update(Message::Shortcut((1, hotkey::Signal::Down)));
+        assert!(a.countdown.is_none() && a.live.is_none());
+        a.update(Message::Authorize(false));
+        a.update(Message::Shortcut((1, hotkey::Signal::Down)));
+        assert!(a.countdown.is_none()); // Retired session cannot start.
+        a.update(Message::Panel(ui::Event::Primary));
+        assert!(a.countdown.is_some()); // Local fallback still works.
+        a.update(Message::Cancel);
+    }
+
+    #[test]
+    fn panel_automatic_selection_requires_valid_focus() {
+        use profile_match::Rule;
+        let mut a = App::new();
+        a.update(Message::Add);
+        a.update(Message::Program("game".into()));
+        a.update(Message::Rule(Rule::Executable));
+        a.update(Message::Generation(OFF));
+        a.update(Message::Hud(true));
+        a.update(Message::Select(0));
+        a.update(Message::Automatic(true));
+        assert!(a.ui_snapshot().available);
+        assert!(a.auto_requested() && a.countdown.is_none() && a.live.is_none());
+        assert!(a.resolve_profile(None).is_err());
+        assert_eq!(a.selected, 0);
+        assert!(a.live.is_none() && a.focus.is_none());
+        let (launch, _) = a
+            .resolve_profile(Some((Some("/opt/game".into()), None)))
+            .unwrap();
+        assert!(!launch.interpolate() && a.ui_snapshot().hud);
+        assert_eq!(a.selected, 2);
+        a.update(Message::Stop);
+        assert_eq!(a.selected, 0);
+        a.update(Message::Select(2));
+        assert!(!a.auto_requested());
+        a.update(Message::Select(0));
+        a.update(Message::Start);
+        assert!(a.auto_pending && a.focus.is_some());
+        a.update(Message::Cancel);
+        assert!(!a.auto_pending && a.focus.is_none());
+    }
+    #[test]
+    fn panel_ambiguous_profiles_use_global() {
+        let mut a = App::new();
+        for _ in 0..2 {
+            a.update(Message::Add);
+            a.update(Message::Program("Game".into()));
+            a.update(Message::Rule(profile_match::Rule::Class));
+        }
+        a.update(Message::Select(0));
+        a.resolve_profile(Some((None, Some("Game".into()))))
+            .unwrap();
+        assert_eq!(a.selected, 0);
+    }
+
+    #[test]
+    fn panel_routes_preferences_and_hud() {
+        use ui::Event as E;
+        let mut a = App::new();
+        for event in [
+            E::Add,
+            E::Name("Prueba".into()),
+            E::Program("juego".into()),
+            E::Output(ui::Output::Demo),
+            E::Input(ui::Input::Hd),
+            E::Filter(ui::Filter::Bilinear),
+            E::Size(ui::SizeMode::Custom),
+            E::Factor(5),
+            E::Generation(ui::Generation::Off),
+            E::Hud(true),
+            E::Metric(0, false),
+        ] {
+            a.update(Message::Panel(event));
+        }
+        let s = a.ui_snapshot();
+        assert_eq!(s.profiles[s.selected], "Prueba");
+        assert_eq!(s.program, "juego");
+        assert_eq!(s.planned_output, "1600 × 900");
+        assert_eq!(s.generation, ui::Generation::Off);
+        assert!(s.hud && !s.metrics[0].enabled);
+        a.update(Message::Panel(E::Confirm(true)));
+        a.update(Message::Panel(E::Escape));
+        assert!(!a.removing);
+        a.update(Message::Panel(E::NextProfile));
+        assert_eq!(a.selected, 0);
+    }
+
+    #[test]
+    fn panel_keeps_start_target_and_cancels_deadline() {
+        use ui::Event as E;
+        let mut a = App::new();
+        a.update(Message::Panel(E::Primary));
+        assert!(a.focus.is_some());
+        a.update(Message::Panel(E::Select(1)));
+        assert!(matches!(
+            a.ui_snapshot().session,
+            ui::Session::Waiting { demo: false, .. }
+        ));
+        a.update(Message::Panel(E::Escape));
+        assert!(a.focus.is_none() && a.countdown.is_none());
+        a.update(Message::Panel(E::Primary));
+        assert!(a.focus.is_none());
+        assert!(matches!(
+            a.ui_snapshot().session,
+            ui::Session::Waiting { demo: true, .. }
+        ));
+        a.update(Message::Panel(E::Primary));
+        assert!(a.countdown.is_none());
+    }
+    #[test]
+    fn profiles_are_independent() {
+        let mut a = App::new();
+        a.update(Message::Add);
+        a.update(Message::Name("Test".into()));
+        a.update(Message::Program("game".into()));
+        a.update(Message::Hud(true));
+        a.update(Message::Metric(0, false));
+        assert_eq!(a.profiles[2].name, "Test");
+        assert_eq!(a.profiles[2].program, "game");
+        assert!(!a.profiles[0].hud);
+        assert!(a.profiles[0].metrics[0]);
+        a.update(Message::Confirm(true));
+        a.update(Message::Delete);
+        assert_eq!(a.profiles.len(), 2);
+        assert_eq!(a.selected, 0);
+        a.update(Message::Confirm(true));
+        a.update(Message::Delete);
+        assert_eq!(a.profiles.len(), 2);
+    }
+    #[test]
+    fn advanced_generation_snapshots_real_launch_and_rejects_demo() {
+        use crate::live::GenerationMode;
+        let mut a = App::new();
+        for (ui_mode, expected) in [
+            (ui::Generation::X3, GenerationMode::X3),
+            (ui::Generation::X4, GenerationMode::X4),
+            (
+                ui::Generation::Adaptive,
+                GenerationMode::Adaptive { target_fps: 60 },
+            ),
+        ] {
+            a.update(Message::Panel(ui::Event::Generation(ui_mode)));
+            a.update(Message::Panel(ui::Event::PaceLimit(
+                Rate::from_u16(144).unwrap(),
+            )));
+            a.update(Message::Panel(ui::Event::AdaptiveTarget(
+                Rate::from_u16(60).unwrap(),
+            )));
+            a.update(Message::Start);
+            let Some(Launch::Paced(options)) = a.pending_launch else {
+                panic!("real paced launch required")
+            };
+            assert_eq!(options.mode, expected);
+            assert_eq!(
+                options.refresh_hz,
+                if ui_mode == ui::Generation::Adaptive {
+                    60
+                } else {
+                    144
+                }
+            );
+            a.update(Message::Generation(OFF));
+            assert!(matches!(a.pending_launch, Some(Launch::Paced(_))));
+            a.update(Message::Cancel);
+            assert!(a.pending_launch.is_none() && a.live.is_none());
+        }
+        a.update(Message::Panel(ui::Event::Generation(
+            ui::Generation::Adaptive,
+        )));
+        a.update(Message::Panel(ui::Event::Output(ui::Output::Demo)));
+        assert!(a.ui_snapshot().action(&ui::Event::Primary).is_none());
+        a.update(Message::Start);
+        assert!(a.countdown.is_none() && a.live.is_none());
+        a.update(Message::Generation(FG[1]));
+        a.update(Message::Start);
+        assert!(matches!(
+            a.pending_launch,
+            Some(Launch::Legacy { interpolate: true })
+        ));
+        a.update(Message::Cancel);
+    }
+
+    #[test]
+    fn cpu_scalers_route_without_silent_substitution() {
+        use crate::scale::Filter as EngineFilter;
+        let mut a = App::new();
+        a.update(Message::Panel(ui::Event::Output(ui::Output::Demo)));
+        a.update(Message::Panel(ui::Event::Filter(ui::Filter::Lanczos3)));
+        assert_eq!(
+            a.profiles[0].plan().effective_filter(),
+            EngineFilter::Lanczos3
+        );
+        assert_eq!(a.ui_snapshot().filter, ui::Filter::Lanczos3);
+        a.update(Message::Panel(ui::Event::Filter(ui::Filter::Scale2x)));
+        let plan = a.profiles[0].plan();
+        assert_eq!(plan.effective_filter(), EngineFilter::Scale2x);
+        assert_eq!(plan.output, Resolution::HD);
+        assert!(!a.profiles[0].custom());
+        a.update(Message::Panel(ui::Event::Input(ui::Input::Hd)));
+        assert!(a.profiles[0].start_error().is_some());
+        assert!(a.ui_snapshot().action(&ui::Event::Primary).is_none());
+        a.update(Message::Start);
+        assert!(a.countdown.is_none() && a.live.is_none());
+        a.update(Message::Panel(ui::Event::Output(ui::Output::Window)));
+        assert!(a.profiles[0].start_error().is_none());
+        // The focused window may be QHD (exact HD doubling) even though the
+        // Demo viewer is limited to 1080p. An integer filter request at HD
+        // cannot be erased by the Demo's FHD bound either.
+        assert_eq!(
+            a.profiles[0].plan().effective_filter(),
+            EngineFilter::Scale2x
+        );
+        a.update(Message::Panel(ui::Event::Filter(ui::Filter::Integer)));
+        assert_eq!(
+            a.profiles[0].plan().effective_filter(),
+            EngineFilter::Integer
+        );
+    }
+
+    #[test]
+    fn scale_constraints() {
+        let mut a = App::new();
+        a.update(Message::Mode(MODE[1]));
+        assert!(!a.profiles[0].custom());
+        a.update(Message::Scale(SCALE[3]));
+        a.update(Message::Mode(MODE[1]));
+        a.update(Message::Factor(11));
+        assert_eq!(a.profiles[0].factor, 11);
+        a.update(Message::Scale(SCALE[2]));
+        assert_eq!(a.profiles[0].factor, 8);
+    }
+    #[test]
+    fn cancel_ignores_late_tick() {
+        let mut app = App::new();
+        app.update(Message::Start);
+        assert!(app.focus.is_some());
+        assert!(app.countdown.is_some());
+        app.update(Message::Cancel);
+        app.update(Message::Tick(Instant::now() + Duration::from_secs(6)));
+        assert!(app.countdown.is_none() && app.live.is_none() && app.focus.is_none());
+    }
+
+    #[test]
+    fn start_snapshots_source_and_waits() {
+        let mut app = App::new();
+        app.update(Message::Source(SOURCE[1]));
+        app.update(Message::Start);
+        let (start, demo, fg, plan) = app.countdown.unwrap();
+        assert!(demo && fg);
+        assert_eq!(plan, Plan::native(Resolution::SD));
+        app.update(Message::Resolution(Resolution::HD));
+        app.update(Message::Source(SOURCE[0]));
+        app.update(Message::Tick(start + Duration::from_millis(4999)));
+        assert_eq!(
+            app.countdown,
+            Some((start, true, true, Plan::native(Resolution::SD)))
+        );
+        assert!(app.live.is_none());
+        app.update(Message::Stop);
+        assert!(app.countdown.is_none());
+    }
+    #[test]
+    fn hud_switches_and_selection() {
+        let mut app = App::new();
+        assert!(app.panel(Resolution::SD, true).is_none());
+        app.update(Message::Hud(true));
+        assert!(app.panel(Resolution::SD, true).is_some());
+        for i in 0..hud::COUNT {
+            app.update(Message::Metric(i, false));
+        }
+        assert!(app.panel(Resolution::SD, true).is_some()); // Mandatory authentic/copy metrics remain.
+        app.update(Message::Metric(7, true));
+        assert!(app.panel(Resolution::SD, true).is_some());
+        app.update(Message::Hud(false));
+        assert!(app.panel(Resolution::SD, true).is_none());
+    }
+
+    #[test]
+    #[ignore = "requiere un servidor X11 virtual aislado"]
+    fn virtual_hud() {
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        let mut app = App::new();
+        app.update(Message::Select(1));
+        app.update(Message::Generation(OFF));
+        assert_eq!(app.profiles[1].source, SOURCE[1]);
+        app.update(Message::Start);
+        app.update(Message::Tick(Instant::now() + frost_ui::DELAY));
+        let sample = |app: &mut App| {
+            let start = Instant::now();
+            let count = app.stats.source;
+            while app.stats.source < count + 5 {
+                std::thread::sleep(Duration::from_millis(20));
+                app.update(Message::Tick(Instant::now()));
+                assert!(
+                    app.live.is_some() && start.elapsed() < Duration::from_secs(3),
+                    "{:?}",
+                    app.error
+                );
+            }
+            app.update(Message::Sample(Instant::now(), hud::System::local()));
+        };
+        sample(&mut app);
+        assert_eq!(app.stats.output, Some(Resolution::HD));
+        assert!(app.stats.checked_hud >= 3);
+        app.update(Message::Hud(false));
+        sample(&mut app);
+        let before = app.stats.checked_hud;
+        sample(&mut app);
+        assert_eq!(before, app.stats.checked_hud);
+        app.update(Message::Hud(true));
+        for i in 0..hud::COUNT {
+            app.update(Message::Metric(i, i == 7));
+        }
+        sample(&mut app);
+        assert!(app.stats.checked_hud > before);
+        app.update(Message::Stop);
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        while app.live.is_some() && Instant::now() < stop_deadline {
+            app.update(Message::Tick(Instant::now()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.live.is_none() && !app.stopping);
+        println!("HUD activado, desactivado y solo GPU: {:?}", app.stats);
+
+        // Independent comparison against a clean source with a known color.
+        for res in [Resolution::SD, Resolution::HD] {
+            let mut view = windows::Preview::new(res, true).unwrap();
+            let input = vec![42; res.pixels() * 3];
+            let panel = app.panel(res, false).unwrap();
+            view.present_with_hud(&input, Some(&panel)).unwrap();
+            let image = view.read_rgba().unwrap();
+            let changed = image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[..3] != [42; 3])
+                .count();
+            assert!(changed > 1000 && changed < res.pixels() / 10);
+            assert!(input.iter().all(|&b| b == 42));
+            view.present(&input).unwrap();
+            assert!(view
+                .read_rgba()
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[..3] == [42; 3]));
+            println!("{res}: {changed} píxeles de HUD, originales intactos");
+        }
+    }
+    #[test]
+    fn scaling_is_snapshotted_at_start() {
+        let mut app = App::new();
+        app.update(Message::Scale(SCALE[3]));
+        assert_eq!(
+            app.profiles[0].plan(),
+            Plan::window_processing(
+                crate::scale::ProcessingSize::Percent(50),
+                crate::scale::Filter::Bilinear
+            )
+        );
+        app.update(Message::Source(SOURCE[1]));
+        assert_eq!(app.profiles[0].plan().output, Resolution::HD);
+        app.update(Message::Mode(MODE[1]));
+        app.update(Message::Factor(5));
+        app.update(Message::Start);
+        app.update(Message::Resolution(Resolution::HD));
+        let plan = app.countdown.unwrap().3;
+        assert_eq!(plan.input, Resolution::SD);
+        assert_eq!(
+            plan.output,
+            Resolution {
+                width: 800,
+                height: 450
+            }
+        );
+        app.update(Message::Factor(16));
+        assert_eq!(app.profiles[0].plan().output, Resolution::FHD);
+        app.update(Message::Scale(SCALE[2]));
+        assert_eq!(app.profiles[0].plan(), Plan::native(Resolution::HD));
+        app.update(Message::Cancel);
+    }
+}

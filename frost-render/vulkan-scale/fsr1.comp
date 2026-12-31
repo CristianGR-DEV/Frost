@@ -1,0 +1,77 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+// Frost integration of the original AMD FSR1 FP32 shader functions.
+// Upstream headers and their MIT notices are preserved in third_party/fsr1/.
+#define A_GPU 1
+#define A_GLSL 1
+#include "third_party/fsr1/ffx_a.h"
+#define FSR_EASU_F 1
+#define FSR_RCAS_F 1
+#include "third_party/fsr1/ffx_fsr1.h"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer InputPixels { uint8_t src[]; };
+layout(set=0,binding=1,std430) writeonly buffer OutputPixels { uint8_t dst[]; };
+layout(set=0,binding=2,std430) buffer IntermediatePixels { vec4 intermediate[]; };
+layout(push_constant) uniform Params {
+    ivec2 inputSize;
+    ivec2 outputSize;
+    ivec2 origin;
+    ivec2 extent;
+    int phase;
+    int stops;
+} p;
+
+// RGB8 input is perceptual SDR, in [0,1] with no extra transfer function.
+// Match GLSL textureGather's component order and CLAMP_TO_EDGE sampling.
+float loadChannel(ivec2 pos,int channel) {
+    ivec2 q=clamp(pos,ivec2(0),p.inputSize-1);
+    return float(uint(src[3*(q.y*p.inputSize.x+q.x)+channel]))*(1.0/255.0);
+}
+vec4 gatherChannel(vec2 pos,int c) {
+    ivec2 q=ivec2(floor(pos*vec2(p.inputSize)-0.5));
+    return vec4(loadChannel(q+ivec2(0,1),c),loadChannel(q+ivec2(1,1),c),
+                loadChannel(q+ivec2(1,0),c),loadChannel(q,c));
+}
+AF4 FsrEasuRF(AF2 pos) { return gatherChannel(pos,0); }
+AF4 FsrEasuGF(AF2 pos) { return gatherChannel(pos,1); }
+AF4 FsrEasuBF(AF2 pos) { return gatherChannel(pos,2); }
+AF4 FsrRcasLoadF(ASU2 pos) {
+    ivec2 q=clamp(pos,ivec2(0),p.extent-1);
+    return intermediate[q.y*p.extent.x+q.x];
+}
+void FsrRcasInputF(inout AF1 r,inout AF1 g,inout AF1 b) {}
+
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    if(p.phase==0) {
+        if(any(greaterThanEqual(xy,p.extent))) return;
+        uvec4 c0,c1,c2,c3;
+        FsrEasuCon(c0,c1,c2,c3,float(p.inputSize.x),float(p.inputSize.y),
+            float(p.inputSize.x),float(p.inputSize.y),float(p.extent.x),float(p.extent.y));
+        vec3 pixel;
+        FsrEasuF(pixel,uvec2(xy),c0,c1,c2,c3);
+        intermediate[xy.y*p.extent.x+xy.x]=vec4(pixel,1.0);
+        return;
+    }
+    if(any(greaterThanEqual(xy,p.outputSize))) return;
+    ivec2 q=xy-p.origin;
+    vec3 pixel=vec3(0);
+    if(all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,p.extent))) {
+        uvec4 constants;
+        FsrRcasCon(constants,float(p.stops));
+        // Preserve the upstream FP32 algorithm. Sanitize nonfinite outputs if
+        // a driver propagates undefined reciprocal operations at RGB extremes.
+        FsrRcasF(pixel.r,pixel.g,pixel.b,uvec2(q),constants);
+        vec3 fallback=FsrRcasLoadF(q).rgb;
+        if(isnan(pixel.r)||isinf(pixel.r)) pixel.r=fallback.r;
+        if(isnan(pixel.g)||isinf(pixel.g)) pixel.g=fallback.g;
+        if(isnan(pixel.b)||isinf(pixel.b)) pixel.b=fallback.b;
+    }
+    ivec3 value=ivec3(clamp(pixel,0.0,1.0)*255.0+0.5);
+    int k=3*(xy.y*p.outputSize.x+xy.x);
+    dst[k]=uint8_t(value.r);
+    dst[k+1]=uint8_t(value.g);
+    dst[k+2]=uint8_t(value.b);
+}
