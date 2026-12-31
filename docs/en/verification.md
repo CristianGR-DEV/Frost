@@ -2,28 +2,15 @@
 
 [Home](../../README.md) · [Español](../es/verification.md)
 
-## Proposed CI
+## Linux CI
 
-On each pull request targeting `integration/laptop`, run two independent Linux jobs. Record Rust, Cargo, glslc and spirv-val versions.
+The [workflow](../../.github/workflows/linux.yml) targets pushes and pull requests to `integration/laptop`. A single GitHub-hosted Ubuntu 24.04 job uses Rust 1.101.0 and one Cargo build worker. Checkout is pinned by commit with read-only contents access and no persisted credentials. No project secrets, shared caches or artifact uploads are configured.
 
-### CPU
+1. Install the packages listed in the workflow. The linked ash backend needs the Vulkan loader. Desktop uses systemd and its tests link GLib and GStreamer core, app and video. Wayland and xkbcommon headers cover the windowing stack.
+2. Fetch the root, vulkan-demo, vulkan-scale, vulkan-interop and desktop graphs with `cargo fetch --locked`. Run `cargo build --release --frozen` and `cargo test --release --frozen` in each directory, adding `--workspace` at the root. Frozen mode locks resolution and disables Cargo network access.
+3. The build scripts invoke glslc and spirv-val. Before desktop builds, CI checks all eight demo outputs for Vulkan 1.1 and four scaling outputs for Vulkan 1.2 with spirv-val. Validation checks the modules without running them on hardware.
 
-Run the root workspace tests.
-
-```sh
-cargo test --workspace --locked
-```
-
-### Shaders and desktop
-
-Install the libraries listed in the README. Build scripts invoke glslc and spirv-val. Desktop checks alone miss vulkan-scale.
-
-```sh
-for dir in frost-render/vulkan-demo frost-render/vulkan-scale frost-render/vulkan-interop frost-ui/desktop
-do
-  cargo check --locked --all-targets --manifest-path "$dir/Cargo.toml" || exit 1
-done
-```
+The first hosted run must confirm package installation, linking and test results. Only default features and non-ignored tests run. A passing job provides no frame-rate or device compatibility guarantee.
 
 ### Pending GPU and display checks
 
@@ -34,6 +21,10 @@ After code review, manually launch the application in an isolated session. Try D
 The [SPDX inventory](../dependencies-spdx.csv) covers 269 registry packages across five Cargo.lock files, including optional targets. Each archive was verified against its SHA-256 before reading Cargo.toml. The SPDX column normalizes legacy slashes to OR. Review notices for the actual build before shipping binaries.
 
 The [HUD](../../frost-ui/desktop/src/hud.rs) uses Fira Sans Regular 4.203 embedded by [iced_graphics](https://github.com/iced-rs/iced/blob/3997291f318a8bc06fa522f5579836fb3feb94df/graphics/src/text.rs#L110-L129). No system installation of that font is required. Retain its [OFL 1.1 notice](../../packaging/FiraSans-OFL.txt). Font metadata also allows later versions. The embedded Iced-Icons font credits original authors at Fontello. Confirm its specific glyph licensing before distributing binaries. The Frost SVG is separate.
+
+### Iced-Icons binary release check
+
+[iced_graphics 0.14.0](https://github.com/iced-rs/iced/tree/3997291f318a8bc06fa522f5579836fb3feb94df/graphics/fonts) includes Iced-Icons.ttf unconditionally in its font system. Disabling Fira Sans leaves the icons embedded. The font name table says “Copyright (C) 2020 by original authors @ fontello.com”. The archive contains no separate glyph license and the attribution alone does not identify the original icon sets. Obtain the glyph mapping and redistribution terms from upstream and include applicable notices before releasing binaries. Alternatively patch the dependency to substitute independently drawn icons with documented rights and matching code points. Rebuild, check the original font is absent and test every icon. Keep the Fira Sans notice separately.
 
 ## Shaders
 

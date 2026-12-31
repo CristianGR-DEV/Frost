@@ -2,28 +2,15 @@
 
 [Inicio](../../README.es.md) · [English](../en/verification.md)
 
-## Propuesta de CI
+## CI en Linux
 
-En cada solicitud de cambios a `integration/laptop`, usa dos tareas Linux independientes. Guarda las versiones de Rust, Cargo, glslc y spirv-val.
+El [flujo](../../.github/workflows/linux.yml) se activa para envíos y solicitudes de cambio dirigidos a `integration/laptop`. Una sola tarea en Ubuntu 24.04 alojada por GitHub usa Rust 1.101.0 y un único proceso de compilación de Cargo. La acción de descarga está fijada por commit, con lectura del contenido y sin guardar credenciales. No se configuran secretos del proyecto, cachés compartidas ni subida de artefactos.
 
-### CPU
+1. Instala los paquetes del flujo. El enlace de ash requiere el cargador Vulkan. El escritorio usa systemd y sus pruebas enlazan GLib y GStreamer con los componentes core, app y video. Las cabeceras de Wayland y xkbcommon cubren la gestión de ventanas.
+2. Descarga las dependencias de la raíz, vulkan-demo, vulkan-scale, vulkan-interop y escritorio con `cargo fetch --locked`. Ejecuta `cargo build --release --frozen` y `cargo test --release --frozen` en cada directorio, añadiendo `--workspace` en la raíz. El modo congelado fija la resolución e impide el acceso de Cargo a la red.
+3. Los scripts de compilación invocan glslc y spirv-val. Antes de compilar el escritorio, la CI comprueba con spirv-val las ocho salidas de la demo para Vulkan 1.1 y las cuatro de escalado para Vulkan 1.2. Se validan los módulos sin ejecutarlos en hardware.
 
-Ejecuta las pruebas del espacio de trabajo raíz.
-
-```sh
-cargo test --workspace --locked
-```
-
-### Shaders y escritorio
-
-Instala las bibliotecas indicadas en el README. Los scripts de compilación invocan glslc y spirv-val. Comprobar el escritorio por sí solo deja fuera vulkan-scale.
-
-```sh
-for dir in frost-render/vulkan-demo frost-render/vulkan-scale frost-render/vulkan-interop frost-ui/desktop
-do
-  cargo check --locked --all-targets --manifest-path "$dir/Cargo.toml" || exit 1
-done
-```
+La primera ejecución alojada debe confirmar instalación de paquetes, enlace y resultados. Solo se usan las funciones predeterminadas y las pruebas no marcadas para omitir. El éxito de la tarea no garantiza FPS ni compatibilidad con dispositivos.
 
 ### GPU y sesión gráfica pendientes
 
@@ -34,6 +21,10 @@ Tras revisar el código, ejecuta manualmente la aplicación en una sesión aisla
 El [inventario SPDX](../dependencies-spdx.csv) recoge los 269 paquetes externos de los cinco Cargo.lock, incluidos destinos opcionales. Se cotejó cada SHA-256 antes de leer la licencia de Cargo.toml. La columna SPDX normaliza la barra antigua como OR. Revisa los avisos de la selección efectiva antes de distribuir binarios.
 
 El [HUD](../../frost-ui/desktop/src/hud.rs) usa Fira Sans Regular 4.203 integrada en [iced_graphics](https://github.com/iced-rs/iced/blob/3997291f318a8bc06fa522f5579836fb3feb94df/graphics/src/text.rs#L110-L129). No requiere instalar esa fuente. Conserva su [aviso OFL 1.1](../../packaging/FiraSans-OFL.txt). Los metadatos permiten también versiones posteriores. Iced-Icons se integra igualmente y atribuye los glifos a autores de Fontello. Falta confirmar su licencia específica antes de distribuir el ejecutable. El SVG de Frost es independiente.
+
+### Verificación de Iced-Icons antes de distribuir binarios
+
+[iced_graphics 0.14.0](https://github.com/iced-rs/iced/tree/3997291f318a8bc06fa522f5579836fb3feb94df/graphics/fonts) integra Iced-Icons.ttf de forma incondicional en su sistema de fuentes. Desactivar Fira Sans mantiene los iconos integrados. La tabla de nombres indica «Copyright (C) 2020 by original authors @ fontello.com». El paquete carece de licencia separada para los glifos y esa atribución no identifica las colecciones originales. Antes de distribuir binarios, pide al proyecto de origen la correspondencia de glifos y las condiciones de redistribución e incluye los avisos aplicables. Como alternativa, adapta la dependencia para sustituirlos por iconos dibujados de forma independiente con derechos documentados y los mismos puntos de código. Vuelve a compilar, verifica que la fuente original está ausente y prueba cada icono. Conserva por separado el aviso de Fira Sans.
 
 ## Shaders
 
