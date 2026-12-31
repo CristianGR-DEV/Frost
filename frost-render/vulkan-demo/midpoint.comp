@@ -1,4 +1,7 @@
 #version 450
+#if defined(STATIC_TILE_SKIP) && defined(FLOW)
+#error STATIC_TILE_SKIP is only validated for the native grid
+#endif
 layout(local_size_x=8, local_size_y=8) in;
 layout(binding=0, std430) buffer Frames { uint pixels[]; };
 layout(push_constant) uniform Params { ivec2 size; int radius; int slots; int halo; int epoch; ivec2 phases[3];
@@ -39,6 +42,11 @@ shared int light[2][961];
 #endif
 shared uint tile[2][strideRGB*strideRGB];
 shared ivec4 scores[64];
+#ifdef STATIC_TILE_SKIP
+// Native grid only. Exact equality over the loaded tile AND its halo,
+// checked afresh for every pair, proves the normal search selects zero.
+shared uint tileDirty;
+#endif
 
 ivec3 readRGB(int frame, ivec2 local) {
     uint v = tile[frame][local.y*strideRGB+local.x];
@@ -172,15 +180,41 @@ void main() {
     ivec2 extent = min(size-start, ivec2(8));
     int area = size.x*size.y;
     int side = 8+2*halo;
+#ifdef STATIC_TILE_SKIP
+    if (lane==0) tileDirty=0u;
+    barrier();
+    bool laneDirty=false;
+#endif
     for (int i=lane; i<side*side; i+=64) {
         ivec2 local = ivec2(i%side,i/side);
         ivec2 src = clamp(start+local-halo,ivec2(0),size-1);
         int index = src.y*size.x+src.x;
         int slot = local.y*strideRGB+local.x;
+#ifdef STATIC_TILE_SKIP
+        uint a=LOAD_A(index,area), b=LOAD_B(index,area);
+        tile[0][slot]=a;
+        tile[1][slot]=b;
+        laneDirty=laneDirty || (a!=b);
+#else
         tile[0][slot] = LOAD_A(index,area);
         tile[1][slot] = LOAD_B(index,area);
+#endif
     }
+#ifdef STATIC_TILE_SKIP
+    if (laneDirty) atomicOr(tileDirty,1u);
+#endif
     barrier();
+#ifdef STATIC_TILE_SKIP
+    // Uniform after the barrier: identical packed RGB everywhere in the
+    // source cache makes the zero-motion candidate's error exactly zero.
+    // It wins the distance tie-break. All lanes take this branch or none;
+    // only here, after the last barrier on this path, may invalid lanes exit.
+    if (tileDirty==0u) {
+        ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+        if (all(lessThan(p,size))) synthesize(p,p-start+halo,ivec2(0));
+        return;
+    }
+#endif
 
     // Round interpolated RGB before computing luma, exactly as on the CPU.
     int pitch = 15+2*radius;

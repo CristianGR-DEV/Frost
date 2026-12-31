@@ -54,6 +54,14 @@ use x11rb::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+// Independent, test-only transport until the Vulkan worker and its lifetime are validated.
+#[cfg(test)]
+#[allow(dead_code)]
+mod pair_gate;
+#[cfg(test)]
+#[allow(dead_code)]
+mod pair_transport;
+
 // Both openers invoke the callback synchronously, only after device setup.
 // Once playback starts, propagate every error without restarting capture.
 fn finish_open(

@@ -57,11 +57,16 @@ jobs:
             cargo build --release --frozen --manifest-path "$dir/Cargo.toml"
             cargo test --release --frozen --manifest-path "$dir/Cargo.toml"
           done
-      - name: Check all twelve generated shader variants
+      - name: Check all sixteen generated shader variants
         shell: bash
         run: |
           cd "$CARGO_TARGET_DIR/release/build"
           for shader in {flow,midpoint}{,-confidence}{,-swapped}; do
+            file=$(find . -type f -path "*/out/$shader.spv" -print -quit)
+            test -n "$file"
+            spirv-val --target-env vulkan1.1 "$file"
+          done
+          for shader in midpoint-static-tile{,-confidence}{,-swapped}; do
             file=$(find . -type f -path "*/out/$shader.spv" -print -quit)
             test -n "$file"
             spirv-val --target-env vulkan1.1 "$file"
@@ -71,6 +76,8 @@ jobs:
             test -n "$file"
             spirv-val --target-env vulkan1.2 "$file"
           done
+      - name: Check native static tile CPU reference
+        run: python3 frost-render/vulkan-demo/tests/static_tile_reference.py
       - name: Build and test desktop without launching a graphical session
         working-directory: frost-ui/desktop
         run: |
