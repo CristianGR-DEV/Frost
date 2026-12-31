@@ -19,6 +19,8 @@
 
 **Monitor de carga opcional.** `FROST_NVML=1` habilita el lector local NVML de NVIDIA. Ejecuta `frost-vulkan-demo --list-adapters` con esa variable y copia exactamente el `FROST_OPTICAL_KEY` (UUID del dispositivo y del controlador) que muestre el adaptador elegido antes de iniciar Frost. La comprobación inicial de la RTX 3050 verificó PCI y UUID del dispositivo; no es una prueba de rendimiento generando fotogramas. Intel UHD carece del contador legible exigido en la configuración probada; mantén la generación apagada y conserva originales y escalado. El dato de NVIDIA en caché es ocupación del dispositivo completo, no solo Frost ni FPS visibles. La ausencia o caducidad de la lectura no se interpreta como cero. Pasó una comprobación privada de salida 720p sin generación con Intel; no hay medición física de pantalla.
 
+**Microbenchmark de escalado CPU.** En el Core i5-11400H probado se compararon 31 lotes alternados de 128 filas sintéticas idénticas entre mezcla vertical escalar y SSE2 detectado en ejecución. Anchura 1280: mediana 5,880 µs/fila frente a 2,222 (2,65×); p95 6,337 frente a 2,354 µs. Anchura 1920: mediana 8,582 frente a 3,081 µs/fila (2,79×); p95 9,192 frente a 3,429 µs. La salida coincide byte a byte, incluidas anchuras impares y relleno. Se conserva la alternativa escalar. Es una medición del microkernel, no del escalado completo ni de FPS. La integración de escritorio pasó 96 pruebas predeterminadas y 103 con salida experimental; no hay mediciones físicas nuevas.
+
 ## Matriz de pruebas
 
 Todas las mediciones físicas siguientes están pendientes. Separa requisitos, resultado funcional y rendimiento. Una configuración rechazada carece de medición de rendimiento.

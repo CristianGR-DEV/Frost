@@ -2,6 +2,8 @@
 //! receives the unscaled RGB frames. No output-sized intermediate allocation.
 use crate::Resolution;
 
+mod vertical;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     Native,
@@ -445,10 +447,7 @@ impl Scaler {
                 }
                 let top = &self.rows[y.first % 2];
                 let bottom = &self.rows[y.second % 2];
-                for ((px, &a), &b) in dst.iter_mut().zip(top).zip(bottom) {
-                    *px = ((u32::from(a) * (256 - y.weight) + u32::from(b) * y.weight + 32768)
-                        >> 16) as u8;
-                }
+                vertical::blend(top, bottom, dst, y.weight);
             }
             return Ok(());
         }
