@@ -592,21 +592,61 @@ pub fn run_on_deferred(
     open(Opening::Deferred(key), monitor, test)
 }
 
+/// Conservative precise reservation, including hardware with no optional
+/// memory-budget extension. Requires explicit adapter identity and preparation.
+/// Does not change the existing device load-monitor admission policy. Frame
+/// storage (including coexistence during growth) never exceeds the old fixed
+/// buffer's logical byte ceiling; the real driver allocation can be smaller
+/// than that ceiling or fail normally.
+pub fn run_on_bounded_deferred(
+    key: DeviceKey,
+    monitor: Option<LoadMonitor>,
+    test: impl FnOnce(&mut Gpu) -> Result<()>,
+) -> Result<()> {
+    open(Opening::BoundedDeferred(key), monitor, test)
+}
+
 #[derive(Clone, Copy)]
 enum Opening {
     Legacy(Option<DeviceKey>),
     Deferred(DeviceKey),
+    BoundedDeferred(DeviceKey),
 }
 
 impl Opening {
     fn key(self) -> Option<DeviceKey> {
         match self {
             Self::Legacy(key) => key,
-            Self::Deferred(key) => Some(key),
+            Self::Deferred(key) | Self::BoundedDeferred(key) => Some(key),
         }
     }
 
+    fn frame_ceiling(self) -> Option<u64> {
+        matches!(self, Self::BoundedDeferred(_)).then_some(BYTES)
+    }
+
+    fn reservation_limits(self, mut limits: capacity::Limits) -> capacity::Limits {
+        if let Some(ceiling) = self.frame_ceiling() {
+            limits.storage_range = limits.storage_range.min(ceiling);
+            limits.max_allocation = limits.max_allocation.min(ceiling);
+        }
+        limits
+    }
+
+    fn ensure_releasable(self, pending: bool) -> Result<()> {
+        if pending {
+            return Err(capacity::Rejection::InFlight.into());
+        }
+        if matches!(self, Self::Legacy(_)) {
+            return Err("idle frame release requires a deferred opening".into());
+        }
+        Ok(())
+    }
+
     fn initial_bytes(self, limits: capacity::Limits, measured: bool) -> Result<Option<u64>> {
+        if matches!(self, Self::BoundedDeferred(_)) {
+            return Ok(None);
+        }
         if matches!(self, Self::Deferred(_)) {
             if !measured {
                 return Err("deferred frame storage requires VK_EXT_memory_budget".into());
@@ -1714,6 +1754,53 @@ mod deferred_tests {
             };
             assert_eq!(legacy.initial_bytes(large, false).unwrap(), Some(BYTES));
         }
+    }
+
+    #[test]
+    fn bounded_deferred_requires_preparation_without_optional_budget() {
+        let mode = Opening::BoundedDeferred(KEY);
+        assert_eq!(mode.key(), Some(KEY));
+        assert_eq!(mode.initial_bytes(SMALL, false).unwrap(), None);
+        assert_eq!(mode.initial_bytes(SMALL, true).unwrap(), None);
+        assert_eq!(mode.frame_ceiling(), Some(BYTES));
+        assert_eq!(Opening::Deferred(KEY).frame_ceiling(), None);
+        assert_eq!(mode.reservation_limits(SMALL), SMALL);
+        let large = Limits {
+            storage_range: u64::MAX,
+            max_allocation: u64::MAX,
+            coherent_heap_size: u64::MAX,
+            coherent_budget_remaining: None,
+            ..SMALL
+        };
+        let bounded = mode.reservation_limits(large);
+        assert_eq!(bounded.storage_range, BYTES);
+        assert_eq!(bounded.max_allocation, BYTES);
+        assert_eq!(bounded.coherent_heap_size, large.coherent_heap_size);
+        assert_eq!(bounded.coherent_budget_remaining, None);
+        assert!(capacity::plan_reservation(
+            (3840, 2160), 1, Grid::Native8, bounded, 0, false
+        ).is_err());
+        assert!(mode.check_prepared(None, 1280, 720, 1).is_err());
+        assert!(mode.check_prepared(Some((1280, 720, 1)), 1280, 720, 1).is_ok());
+        assert!(mode.check_prepared(Some((1280, 720, 1)), 1280, 720, 2).is_err());
+    }
+
+    #[test]
+    fn idle_release_requires_deferred_and_completed_fence() {
+        for mode in [Opening::Deferred(KEY), Opening::BoundedDeferred(KEY)] {
+            let mut fence = PendingFence::default();
+            assert!(mode.ensure_releasable(fence.is_pending()).is_ok());
+            fence.submitted();
+            assert!(mode.ensure_releasable(fence.is_pending()).is_err());
+            assert_eq!(fence.poll(|| Ok(false)).unwrap(), LiveCompletion::InFlightDiscarded);
+            assert!(mode.ensure_releasable(fence.is_pending()).is_err());
+            assert_eq!(fence.poll(|| Ok(true)).unwrap(), LiveCompletion::ReclaimedDiscarded);
+            assert!(mode.ensure_releasable(fence.is_pending()).is_ok());
+            // release_idle_frames clears the prepared tuple; a subsequent
+            // dispatch must explicitly reserve again.
+            assert!(mode.check_prepared(None, 1280, 720, 1).is_err());
+        }
+        assert!(Opening::Legacy(None).ensure_releasable(false).is_err());
     }
 
     #[test]

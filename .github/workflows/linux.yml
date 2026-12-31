@@ -83,3 +83,8 @@ jobs:
         run: |
           cargo build --release --frozen
           cargo test --release --frozen
+      - name: Test combined experimental desktop features without graphical session
+        working-directory: frost-ui/desktop
+        run: |
+          bash -n tests/run-virtual-shm.sh
+          cargo test --release --frozen --features large-output-experimental,shm-capture-experimental

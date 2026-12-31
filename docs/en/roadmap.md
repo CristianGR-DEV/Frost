@@ -6,11 +6,13 @@ Frost is a pre-alpha Rust application for Linux that aims to make scaling and fr
 
 ## Current evidence
 
-The development candidate passes 302 default tests, including 109 desktop tests; the experimental desktop configuration passes 116 tests. Shader validation and isolated software tests are useful but do not establish end-to-end hardware performance. A CPU SSE2 vertical scaling microbenchmark measured 2.65× at a row width of 1280 and 2.79× at 1920 versus its scalar equivalent. These are kernel speedups, not application FPS. Native Wayland presentation, sustained hardware frame generation and performance on older integrated graphics remain unverified. See [Verification](verification.md) for revision-specific results and CI status.
+The development candidate passes 308 default tests, including 112 desktop tests; the experimental desktop configuration passes 119 tests. Shader validation and isolated software tests are useful but do not establish end-to-end hardware performance. A CPU SSE2 vertical scaling microbenchmark measured 2.65× at a row width of 1280 and 2.79× at 1920 versus its scalar equivalent. These are kernel speedups, not application FPS. Native Wayland presentation, sustained hardware frame generation and performance on older integrated graphics remain unverified. See [Verification](verification.md) for revision-specific results and CI status.
 
 The test-only asynchronous transport reserves at most one pair, rejects stale results, and leaves original-frame scheduling independent in the simulated worker tests. It is not yet attached to the live Vulkan renderer. An experimental native shader shortcut for tiles with exactly equal RGB throughout their current tile and halo is compiled but not selected at runtime. The CPU reference covers 435,078 synthesized RGB/tag checks, not GPU equivalence or measured performance.
 
 The deadline policy now has a tested, dormant path that represents unavailable GPU utilization explicitly. It does not activate interpolation on devices without a verified utilization counter. The asynchronous worker and hardware admission still require validation.
+
+The development candidate also passes 123 desktop tests with both experimental features. The synchronous cadence path now plans sources and validates results separately; the live asynchronous worker is still not wired. A separately callable bounded-deferred memory API does not require the optional memory-budget extension, but is not selected by default. Local MIT-SHM capture is opt-in. The private software XWayland fixture validated both acquisition routes at 401×201 with exact pixel parity, fresh changes, watchdog recovery and clean shutdown. This is functional verification, not a physical GPU benchmark or zero-copy claim.
 
 ## P0 — Reliable presentation and measurement
 

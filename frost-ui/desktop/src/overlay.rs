@@ -792,6 +792,8 @@ impl Drop for Watchdog {
 
 mod hud_delta;
 use hud_delta::Repaint;
+#[cfg(feature = "shm-capture-experimental")]
+mod shm_capture;
 
 struct Surface<'a> {
     target: &'a Target,
@@ -806,6 +808,8 @@ struct Surface<'a> {
     sample_x: Vec<usize>,
     upload: Vec<u8>,
     hud_cache: hud_delta::Cache,
+    #[cfg(feature = "shm-capture-experimental")]
+    shm: Option<shm_capture::Capture<'a>>,
     mapped: bool,
 }
 impl Drop for Surface<'_> {
@@ -817,6 +821,8 @@ impl Drop for Surface<'_> {
         let _ = c.free_gc(self.gc);
         let _ = c.free_pixmap(self.buffer);
         let _ = c.flush();
+        #[cfg(feature = "shm-capture-experimental")]
+        drop(self.shm.take());
         let metrics = &self.hud_cache.stats;
         if metrics.attempts != 0 || metrics.save_on_video_ns != 0 {
             use std::io::Write;
@@ -838,13 +844,14 @@ impl<'a> Surface<'a> {
         let c = &d.c;
         let a = &d.a;
         let size = rect.size;
-        {
+        let _source_depth = {
             let source = NamedPixmap::current(c, target.id)?;
             let g = c.get_geometry(source.id)?.reply()?;
             if (g.width, g.height) != (size.width, size.height) {
                 return Ok(None);
             }
-        }
+            g.depth
+        };
         // Validate processing and output dimensions/filters before allocating
         // overlay X resources. Unsupported modes leave the game visible.
         #[cfg(feature = "large-output-experimental")]
@@ -855,6 +862,28 @@ impl<'a> Surface<'a> {
             plan.resolve_window(size)?
         };
         let scaler = Scaler::attached(resolved)?;
+        #[cfg(feature = "shm-capture-experimental")]
+        let shm = if shm_capture::enabled() {
+            match shm_capture::Capture::open(
+                c,
+                d.screen,
+                target.id,
+                size.width,
+                size.height,
+                _source_depth,
+            ) {
+                Ok(capture) => {
+                    eprintln!("FROST_X11_CAPTURE mit-shm");
+                    Some(capture)
+                }
+                Err(reason) => {
+                    eprintln!("FROST_X11_CAPTURE get-image: {reason}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let window = c.generate_id()?;
         let buffer = c.generate_id()?;
         let gc = c.generate_id()?;
@@ -943,17 +972,19 @@ impl<'a> Surface<'a> {
             scaler,
             upload: vec![0; 4 * size.pixels()],
             hud_cache: hud_delta::Cache::new(hud_delta::allowed(target, rect, resolved, fg)),
+            #[cfg(feature = "shm-capture-experimental")]
+            shm,
             mapped: false,
         }))
     }
     #[cfg(test)]
-    fn read(&self) -> Result<Vec<u8>> {
+    fn read(&mut self) -> Result<Vec<u8>> {
         let mut rgb = Vec::new();
         self.read_changed(None, &mut rgb, None)?;
         Ok(rgb)
     }
     fn read_changed(
-        &self,
+        &mut self,
         previous: Option<&[u8]>,
         rgb: &mut Vec<u8>,
         mut diag: Option<&mut Diagnostics>,
@@ -969,6 +1000,41 @@ impl<'a> Surface<'a> {
             return Err("La ventana cambió de tamaño al capturar; vuelve a iniciar".into());
         }
         let read_started = diag.as_ref().and_then(|d| d.begin());
+        let input = self.scaler.plan.input;
+        let sample_x = &self.sample_x;
+        let mut consume = |raw: &[u8]| -> Result<bool> {
+            if let Some(d) = diag.as_deref_mut() {
+                d.stage(Stage::Readback, read_started);
+            }
+            if raw.len() != size.pixels() * 4 {
+                return Err("Captura X11 incompleta".into());
+            }
+            let convert_started = diag.as_ref().and_then(|d| d.begin());
+            let changed = decode_rgb_if_changed(raw, size, input, sample_x, previous, rgb);
+            if let Some(d) = diag.as_deref_mut() {
+                d.stage(Stage::Convert, convert_started);
+                d.stage(Stage::Capture, started);
+            }
+            Ok(changed)
+        };
+        #[cfg(feature = "shm-capture-experimental")]
+        if let Some(shm) = self.shm.as_mut() {
+            match shm.read(
+                source.id,
+                size.width,
+                size.height,
+                geometry.depth,
+                &mut consume,
+            ) {
+                Ok(result) => return result,
+                Err(reason) => {
+                    // Nothing decoded from this failed segment. Retire it
+                    // and use the same current named pixmap via GetImage.
+                    drop(self.shm.take());
+                    eprintln!("FROST_X11_CAPTURE get-image: {reason}");
+                }
+            }
+        }
         let raw = c
             .get_image(
                 ImageFormat::Z_PIXMAP,
@@ -981,26 +1047,7 @@ impl<'a> Surface<'a> {
             )?
             .reply()?
             .data;
-        if let Some(d) = diag.as_deref_mut() {
-            d.stage(Stage::Readback, read_started);
-        }
-        if raw.len() != size.pixels() * 4 {
-            return Err("Captura X11 incompleta".into());
-        }
-        let convert_started = diag.as_ref().and_then(|d| d.begin());
-        let changed = decode_rgb_if_changed(
-            &raw,
-            size,
-            self.scaler.plan.input,
-            &self.sample_x,
-            previous,
-            rgb,
-        );
-        if let Some(d) = diag.as_deref_mut() {
-            d.stage(Stage::Convert, convert_started);
-            d.stage(Stage::Capture, started);
-        }
-        Ok(changed)
+        consume(&raw)
     }
     fn watch_tripped(&self) -> bool {
         self.watch.as_ref().is_some_and(Watchdog::tripped)
@@ -2216,12 +2263,31 @@ struct Cadenced {
     extra_real: u64,
     extra_generated: u64,
     max_images: usize,
+    image_bytes: usize,
 }
 struct Intermediate {
-    due: Duration,
+    // Match the exact slot, not only its deadline.
+    slot: Slot,
     pixels: Arc<[u8]>,
     id: Option<SubmissionId>,
 }
+/// Existing Planner slots and immutable sources; no render has run.
+struct PlannedPair {
+    left: Arc<[u8]>,
+    right: Arc<[u8]>,
+    slots: Vec<Slot>,
+    ratios: Vec<(u32, u32)>,
+    // Legacy dispatch deadline; the asynchronous worker must reserve its
+    // own generated-copy time instead.
+    synchronous_deadline: Option<Duration>,
+}
+
+struct DueFrame {
+    slot: Slot,
+    pixels: Arc<[u8]>,
+    id: Option<SubmissionId>,
+}
+
 impl Cadenced {
     fn new(options: GenerationOptions, size: Resolution) -> Option<Self> {
         let pixels = size.pixels().checked_mul(3)?;
@@ -2235,6 +2301,7 @@ impl Cadenced {
             extra_real: 0,
             extra_generated: 0,
             max_images: (64 * 1024 * 1024 / pixels).clamp(4, 24),
+            image_bytes: pixels,
         })
     }
     fn drop_counts(&self) -> (u64, u64) {
@@ -2252,6 +2319,102 @@ impl Cadenced {
     fn next_due(&self) -> Option<Duration> {
         self.planner.queued().next().map(|s| s.due)
     }
+    /// Register capture and schedule without waiting for interpolation.
+    fn plan_ingest(
+        &mut self,
+        now: Duration,
+        rgb: Vec<u8>,
+        stats: &mut Stats,
+        tracker: Option<&mut Tracker>,
+    ) -> Option<PlannedPair> {
+        if self.frames.back().is_some_and(|(_, p)| p.as_ref() == rgb) {
+            return None;
+        }
+        let previous = self.frames.back().cloned();
+        if !self.planner.push(now, false) {
+            return None;
+        }
+        stats.captured += 1;
+        if let Some(t) = tracker {
+            t.capture(now);
+        }
+        let rgb: Arc<[u8]> = rgb.into();
+        self.frames.push_back((now, rgb.clone()));
+        let pair = previous.and_then(|(before, last)| {
+            // Planner limits due times by refresh, rejects slow pairs, and may give
+            // non-multiple adaptive fractions. Dispatch at most three slots together.
+            let pending: Vec<Slot> = self
+                .planner
+                .queued()
+                .filter(|s| s.kind == Kind::Generated && s.left == before && s.right == now)
+                .collect();
+            let n = pending.len();
+            let max = n.min(gpu::MAX_SLOTS);
+            let mut slots = Vec::with_capacity(max);
+            let mut ratios = Vec::with_capacity(max);
+            for i in 0..max {
+                // If adaptive target exceeds the supported multiplier, choose
+                // evenly spaced interior slots. Missing planned slots will drop.
+                let slot = pending[i * n / max];
+                let req = self.planner.request(
+                    slot,
+                    Source { id: 1, at: before },
+                    Some(Source { id: 2, at: now }),
+                );
+                if let Some(req) = req {
+                    if let Ok(frac) = gpu::planner_fraction(req.numerator, req.denominator) {
+                        if ratios.last() != Some(&frac) {
+                            slots.push(slot);
+                            ratios.push(frac);
+                        }
+                    }
+                }
+            }
+            if ratios.is_empty() {
+                return None;
+            }
+            let synchronous_deadline = self
+                .planner
+                .queued()
+                .find(|s| s.kind == Kind::Real)
+                .map(|s| s.due)
+                .or_else(|| slots.first().map(|s| s.due));
+            Some(PlannedPair { left: last, right: rgb, slots, ratios, synchronous_deadline })
+        });
+        self.prune();
+        pair
+    }
+
+    fn slot_pending(&self, slot: Slot) -> bool {
+        slot.kind == Kind::Generated && self.planner.queued().any(|s| s == slot)
+    }
+
+    /// The caller checks epoch and deadline for async results with PairGate.
+    /// A consumed/preempted slot, duplicate result or malformed image never
+    /// enters the owner's intermediate cache.
+    fn accept_generated(
+        &mut self,
+        slot: Slot,
+        pixels: Arc<[u8]>,
+        done: Duration,
+        stats: &mut Stats,
+        tracker: Option<&mut Tracker>,
+    ) -> bool {
+        if pixels.len() != self.image_bytes
+            || !self.slot_pending(slot)
+            || self.intermediate.iter().any(|f| f.slot == slot)
+        {
+            return false;
+        }
+        stats.generated_ready += 1;
+        let id = tracker.and_then(|t| t.generated(done));
+        self.intermediate.push_back(Intermediate { slot, pixels, id });
+        self.prune();
+        true
+    }
+
+    /// Existing synchronous API uses the same planning and commit steps.
+    /// This refactor does not enable any asynchronous GPU or counter mode.
     fn ingest(
         &mut self,
         now: Duration,
@@ -2266,90 +2429,39 @@ impl Cadenced {
         mut tracker: Option<&mut Tracker>,
         completed: impl Fn() -> Duration,
     ) -> Result<()> {
-        if self.frames.back().is_some_and(|(_, p)| p.as_ref() == rgb) {
+        let Some(pair) = self.plan_ingest(now, rgb, stats, tracker.as_deref_mut()) else {
             return Ok(());
+        };
+        let (out, ms) = render(
+            &pair.left,
+            &pair.right,
+            &pair.ratios,
+            pair.synchronous_deadline,
+        )?;
+        if out.len() != pair.slots.len() {
+            return Err("Número de fotogramas generado incorrecto".into());
         }
-        let previous = self.frames.back().cloned();
-        if !self.planner.push(now, false) {
-            return Ok(());
-        }
-        stats.captured += 1;
-        if let Some(t) = tracker.as_deref_mut() {
-            t.capture(now);
-        }
-        let rgb: Arc<[u8]> = rgb.into();
-        self.frames.push_back((now, rgb.clone()));
-        if let Some((before, last)) = previous {
-            // Planner limits due times by refresh, rejects slow pairs, and may give
-            // non-multiple adaptive fractions. Dispatch at most three slots together.
-            let pending: Vec<Slot> = self
-                .planner
-                .queued()
-                .filter(|s| s.kind == Kind::Generated && s.left == before && s.right == now)
-                .collect();
-            let n = pending.len();
-            let max = n.min(gpu::MAX_SLOTS);
-            let mut due = Vec::with_capacity(max);
-            let mut ratios = Vec::with_capacity(max);
-            for i in 0..max {
-                // If adaptive target exceeds the supported multiplier, choose
-                // evenly spaced interior slots. Missing planned slots will drop.
-                let slot = pending[i * n / max];
-                let req = self.planner.request(
-                    slot,
-                    Source { id: 1, at: before },
-                    Some(Source { id: 2, at: now }),
-                );
-                if let Some(req) = req {
-                    if let Ok(frac) = gpu::planner_fraction(req.numerator, req.denominator) {
-                        if ratios.last() != Some(&frac) {
-                            due.push(slot.due);
-                            ratios.push(frac);
-                        }
-                    }
-                }
-            }
-            if !ratios.is_empty() {
-                let earliest = self
-                    .planner
-                    .queued()
-                    .find(|s| s.kind == Kind::Real)
-                    .map(|s| s.due)
-                    .or_else(|| due.first().copied());
-                let (out, ms) = render(&last, &rgb, &ratios, earliest)?;
-                if out.len() != due.len() {
-                    return Err("Número de fotogramas generado incorrecto".into());
-                }
-                stats.gpu_ms += ms;
-                let done = completed();
-                if ms > 0. {
-                    if let Some(t) = tracker.as_deref_mut() {
-                        t.gpu_ms(done, ms);
-                    }
-                }
-                let mut skip = false;
-                for (due, out) in due.into_iter().zip(out) {
-                    match out {
-                        Outcome::Generated(p) => {
-                            stats.generated_ready += 1;
-                            let id = tracker.as_deref_mut().and_then(|t| t.generated(done));
-                            self.intermediate.push_back(Intermediate {
-                                due,
-                                pixels: p.into(),
-                                id,
-                            });
-                        }
-                        Outcome::Skip => {
-                            skip = true;
-                        }
-                    }
-                }
-                if skip {
-                    stats.skipped += 1;
-                }
+        stats.gpu_ms += ms;
+        let done = completed();
+        if ms > 0. {
+            if let Some(t) = tracker.as_deref_mut() {
+                t.gpu_ms(done, ms);
             }
         }
-        self.prune();
+        let mut skip = false;
+        for (slot, out) in pair.slots.into_iter().zip(out) {
+            match out {
+                Outcome::Generated(p) => {
+                    if !self.accept_generated(slot, p.into(), done, stats, tracker.as_deref_mut()) {
+                        skip = true;
+                    }
+                }
+                Outcome::Skip => skip = true,
+            }
+        }
+        if skip {
+            stats.skipped += 1;
+        }
         Ok(())
     }
     fn prune(&mut self) {
@@ -2362,9 +2474,7 @@ impl Cadenced {
                     .any(|s| s.kind == Kind::Real && s.left == *at)
         });
         self.intermediate.retain(|frame| {
-            self.planner
-                .queued()
-                .any(|s| s.kind == Kind::Generated && s.due == frame.due)
+            self.planner.queued().any(|s| s == frame.slot)
         });
         while self.frames.len() + self.intermediate.len() > self.max_images {
             // Never remove the latest source; discard oldest generated work first.
@@ -2375,23 +2485,20 @@ impl Cadenced {
             // expires that slot), not twice here.
         }
     }
-    fn next(
-        &mut self,
-        now: Duration,
-        _stats: &mut Stats,
-    ) -> Option<(Kind, Duration, Arc<[u8]>, Option<SubmissionId>)> {
+    /// Exact slot metadata remains available to a future UsefulOutput check.
+    fn next_frame(&mut self, now: Duration) -> Option<DueFrame> {
         let slot = self.planner.poll(now)?;
         let frame = match slot.kind {
             Kind::Real => self
                 .frames
                 .iter()
                 .find(|(at, _)| *at == slot.left)
-                .map(|(_, p)| (slot.left, p.clone(), None)),
+                .map(|(_, p)| DueFrame { slot, pixels: p.clone(), id: None }),
             Kind::Generated => self
                 .intermediate
                 .iter()
-                .find(|f| f.due == slot.due)
-                .map(|f| (slot.right, f.pixels.clone(), f.id)),
+                .find(|f| f.slot == slot)
+                .map(|f| DueFrame { slot, pixels: f.pixels.clone(), id: f.id }),
         };
         self.prune();
         if frame.is_none() {
@@ -2400,7 +2507,18 @@ impl Cadenced {
                 Kind::Generated => self.extra_generated += 1,
             }
         }
-        frame.map(|(at, p, id)| (slot.kind, at, p, id))
+        frame
+    }
+
+    fn next(
+        &mut self,
+        now: Duration,
+        _stats: &mut Stats,
+    ) -> Option<(Kind, Duration, Arc<[u8]>, Option<SubmissionId>)> {
+        self.next_frame(now).map(|f| {
+            let at = if f.slot.kind == Kind::Real { f.slot.left } else { f.slot.right };
+            (f.slot.kind, at, f.pixels, f.id)
+        })
     }
 }
 
@@ -2493,6 +2611,103 @@ mod tests {
         }
         wait(app, |a| a.stats.source > 0);
     }
+    #[cfg(feature = "shm-capture-experimental")]
+    #[test]
+    #[ignore = "solo KWin virtual privado; comparar FROST_X11_SHM=0/1"]
+    fn virtual_shm_capture_parity() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
+        let enabled = match std::env::var("FROST_X11_SHM").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => panic!("fixture requires explicit FROST_X11_SHM=0/1"),
+        };
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestShmParity");
+        let size = Resolution { width: 401, height: 201 };
+        d.c.configure_window(id, &ConfigureWindowAux::new()
+            .width(u32::from(size.width)).height(u32::from(size.height)))
+            .unwrap().check().unwrap();
+        let begin = Instant::now();
+        while geometry(&d, id).2 != size.width || geometry(&d, id).3 != size.height {
+            assert!(begin.elapsed() < Duration::from_secs(2), "odd client geometry not applied");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let target = Target::focused(Display::connect().unwrap()).unwrap();
+        assert_eq!(target.id, id);
+        target.d.c.composite_redirect_window(id, Redirect::AUTOMATIC)
+            .unwrap().check().unwrap();
+        let rect = target.rect(None).unwrap().unwrap();
+        assert_eq!(rect.size, size);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut view = Surface::new(&target, rect, Plan::native(size), false, None, Some(stop.clone()), false)
+            .unwrap().unwrap();
+        assert_eq!(view.scaler.plan.input, size);
+        assert_eq!(view.shm.is_some(), enabled, "unexpected X11 capture transport at open");
+
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new()).unwrap().check().unwrap();
+        let fill = |color: u32, x, y, width, height| {
+            d.c.change_gc(gc, &ChangeGCAux::new().foreground(color)).unwrap().check().unwrap();
+            d.c.poly_fill_rectangle(id, gc, &[Rectangle { x, y, width, height }])
+                .unwrap().check().unwrap();
+        };
+        let paint = |color: u32| {
+            fill(color, 0, 0, size.width, size.height);
+            fill(0x11a5ef, size.width as i16 - 1, size.height as i16 - 1, 1, 1);
+        };
+        let reference = || {
+            // Keep the source static during both reads. Sample only our
+            // fresh named pixmap via the conventional reply-based route.
+            let c = &target.d.c;
+            let source = NamedPixmap::current(c, id).unwrap();
+            let raw = c.get_image(ImageFormat::Z_PIXMAP, source.id, 0, 0,
+                size.width, size.height, u32::MAX).unwrap().reply().unwrap().data;
+            assert_eq!(raw.len(), size.pixels() * 4);
+            raw.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect::<Vec<_>>()
+        };
+        let assert_frame = |rgb: &[u8], color: [u8; 3]| {
+            assert_eq!(rgb.len(), size.pixels() * 3);
+            assert!(rgb[..rgb.len() - 3].chunks_exact(3).all(|p| p == color));
+            assert_eq!(&rgb[rgb.len() - 3..], &[0x11, 0xa5, 0xef]);
+            assert_eq!(rgb, reference().as_slice());
+        };
+        paint(0x193b7d);
+        let first = view.read().unwrap();
+        assert_frame(&first, [0x19, 0x3b, 0x7d]);
+        assert_eq!(view.shm.is_some(), enabled, "first read fell back");
+        let mut scratch = Vec::new();
+        assert!(!view.read_changed(Some(&first), &mut scratch, None).unwrap());
+        assert_eq!(view.shm.is_some(), enabled, "unchanged read fell back");
+
+        paint(0xc41289);
+        assert!(view.read_changed(Some(&first), &mut scratch, None).unwrap());
+        assert_ne!(scratch, first);
+        assert_frame(&scratch, [0xc4, 0x12, 0x89]);
+        assert_eq!(view.shm.is_some(), enabled, "changed read fell back");
+
+        assert!(view.observe_source(true).unwrap());
+        assert!(view.show(&scratch, None).unwrap());
+        let cover = view.window;
+        let mapped = || d.c.get_window_attributes(cover).unwrap().reply().unwrap().map_state == MapState::VIEWABLE;
+        assert!(mapped());
+        stop.store(true, Relaxed);
+        let stopping = Instant::now();
+        while mapped() {
+            assert!(stopping.elapsed() < STALE_LIMIT, "stop did not promptly unmap");
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(view);
+        assert!(layer(&d, id).is_none());
+        d.c.free_gc(gc).unwrap().check().unwrap();
+        d.c.destroy_window(id).unwrap().check().unwrap();
+        println!("FROST_SHM_PARITY route={} 401x201 exact BGR-to-RGB, last pixel, unchanged, changed, stop and cleanup",
+            if enabled { "mit-shm" } else { "get-image" });
+    }
+
     #[test]
     #[ignore = "solo KWin virtual privado"]
     fn virtual_capture_watchdog() {
@@ -3464,6 +3679,118 @@ mod tests {
             (2, 3, 0)
         );
         assert!(stats.physical_presented.is_none());
+    }
+
+    #[test]
+    fn cadence_plan_and_commit_keep_exact_slot_identity() {
+        let ms = Duration::from_millis;
+        let mut cadence = Cadenced::new(
+            GenerationOptions::new(GenerationMode::X2, 60),
+            Resolution { width: 2, height: 2 },
+        ).unwrap();
+        let mut stats = Stats::default();
+        assert!(cadence.plan_ingest(ms(0), vec![0;12], &mut stats, None).is_none());
+        let pair = cadence.plan_ingest(ms(40), vec![100;12], &mut stats, None).unwrap();
+        assert_eq!(pair.ratios, [(1,2)]);
+        let slot = pair.slots[0];
+        let mut wrong = slot;
+        wrong.left = ms(1); // same deadline, different source pair
+        let image: Arc<[u8]> = Arc::from(vec![50;12]);
+        assert!(!cadence.accept_generated(wrong, image.clone(), ms(55), &mut stats, None));
+        assert!(!cadence.accept_generated(slot, Arc::from([1]), ms(55), &mut stats, None));
+        let a = cadence.next_frame(ms(50)).unwrap();
+        assert_eq!((a.slot.kind, a.pixels[0]), (Kind::Real, 0));
+        assert!(cadence.accept_generated(slot, image.clone(), ms(55), &mut stats, None));
+        assert!(!cadence.accept_generated(slot, image.clone(), ms(56), &mut stats, None));
+        assert_eq!(stats.generated_ready, 1);
+        let mid = cadence.next_frame(ms(70)).unwrap();
+        assert_eq!((mid.slot, mid.pixels[0]), (slot, 50));
+        assert!(!cadence.accept_generated(slot, image, ms(71), &mut stats, None));
+        let b = cadence.next_frame(ms(90)).unwrap();
+        assert_eq!((b.slot.kind, b.pixels[0]), (Kind::Real, 100));
+        assert_eq!(cadence.drop_counts(), (0, 0));
+    }
+
+    #[test]
+    fn cadence_split_owner_keeps_originals_without_renderer_result() {
+        let ms = Duration::from_millis;
+        let mut cadence = Cadenced::new(
+            GenerationOptions::new(GenerationMode::X2, 60),
+            Resolution { width: 2, height: 2 },
+        ).unwrap();
+        let mut stats = Stats::default();
+        assert!(cadence.plan_ingest(ms(0), vec![0;12], &mut stats, None).is_none());
+        let pair = cadence.plan_ingest(ms(40), vec![100;12], &mut stats, None).unwrap();
+        // Keep immutable pair references as a worker would; never render.
+        let a = cadence.next_frame(ms(50)).unwrap();
+        assert_eq!((a.slot.kind, a.pixels[0]), (Kind::Real, 0));
+        assert!(cadence.next_frame(ms(70)).is_none());
+        let b = cadence.next_frame(ms(90)).unwrap();
+        assert_eq!((b.slot.kind, b.pixels[0]), (Kind::Real, 100));
+        assert_eq!(cadence.drop_counts(), (0, 1));
+        assert_eq!(pair.left[0], 0);
+        assert_eq!(pair.right[0], 100);
+        assert!(!cadence.accept_generated(pair.slots[0], Arc::from(vec![50;12]), ms(91), &mut stats, None));
+        assert_eq!(stats.generated_ready, 0);
+    }
+
+    #[test]
+    fn cadence_owner_keeps_originals_with_fake_transport_in_flight() {
+        use super::{pair_gate::PairGate, pair_transport::{self, Poll}};
+        use std::sync::mpsc;
+        let ms = Duration::from_millis;
+        let mut cadence = Cadenced::new(
+            GenerationOptions::new(GenerationMode::X2, 60),
+            Resolution { width: 2, height: 2 },
+        ).unwrap();
+        let mut stats = Stats::default();
+        assert!(cadence.plan_ingest(ms(0), vec![0;12], &mut stats, None).is_none());
+        let pair = cadence.plan_ingest(ms(40), vec![100;12], &mut stats, None).unwrap();
+        let slot = pair.slots[0];
+        let mut gate = PairGate::new(36);
+        gate.start((2,2)).unwrap();
+        let (mut owner, endpoint) = pair_transport::channel::<(), u32>();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = thread::spawn(move || endpoint.serve_with_clock(
+            |job, ()| {
+                assert_eq!(job.sources(), (&[0;12][..], &[100;12][..]));
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                (Some(vec![50;12]), 17)
+            }, |_| ms(55),
+        ));
+        let job = gate.try_start(slot, ms(40), ms(65), pair.left, pair.right).unwrap();
+        owner.try_submit(&mut gate, job, Instant::now(), ()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(owner.try_poll(&mut gate, ms(50), |s| cadence.slot_pending(s)), Poll::Empty));
+        let a = cadence.next_frame(ms(50)).unwrap();
+        assert_eq!((a.slot.kind, a.pixels[0]), (Kind::Real, 0));
+        assert!(cadence.next_frame(ms(70)).is_none());
+        let b = cadence.next_frame(ms(90)).unwrap();
+        assert_eq!((b.slot.kind, b.pixels[0]), (Kind::Real, 100));
+        assert_eq!(cadence.drop_counts(), (0, 1));
+        release_tx.send(()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            match owner.try_poll(&mut gate, ms(90), |s| cadence.slot_pending(s)) {
+                Poll::Empty => {
+                    assert!(Instant::now() < limit);
+                    thread::yield_now();
+                }
+                Poll::Finished {
+                    ready: Err(super::pair_gate::Reject::Expired),
+                    report: Some(17),
+                    ..
+                } => break,
+                _ => panic!("late result was accepted"),
+            }
+        }
+        assert!(!gate.in_flight());
+        assert_eq!(stats.generated_ready, 0);
+        assert!(cadence.intermediate.is_empty());
+        owner.shutdown(&mut gate);
+        worker.join().unwrap();
     }
 
     #[test]

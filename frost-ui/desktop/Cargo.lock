@@ -535,6 +535,7 @@ dependencies = [
  "frost-vulkan-interop",
  "iced",
  "iced_graphics",
+ "rustix 1.1.7",
  "x11rb",
 ]
 

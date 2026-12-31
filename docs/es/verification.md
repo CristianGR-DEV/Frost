@@ -12,7 +12,11 @@ El [flujo](../../.github/workflows/linux.yml) se activa para envíos y solicitud
 
 En Ubuntu 24.04, instala también `gstreamer1.0-plugins-base` para `videotestsrc`, `videoconvertscale` y `appsink`. El paquete `libgstreamer1.0-0` aporta `identity` y `capsfilter`. La CI comprueba cada elemento con `gst-inspect-1.0` de `gstreamer1.0-tools` antes de compilar. Si falta alguno, revisa los paquetes de ejecución. Las bibliotecas de desarrollo por sí solas no garantizan que esté disponible el vídeo sintético de [la prueba de escritorio](../../frost-ui/desktop/src/stream.rs).
 
-La prueba `stream::tests::converts_and_letterboxes_real_video` sigue activa. Solo se usan las funciones predeterminadas y las pruebas no marcadas para omitir. El éxito de la tarea no garantiza FPS ni compatibilidad con dispositivos.
+La prueba `stream::tests::converts_and_letterboxes_real_video` sigue activa. La CI ejecuta pruebas predeterminadas y las de escritorio con `large-output-experimental,shm-capture-experimental` combinadas; las pruebas gráficas siguen marcadas para omitir. El éxito de la tarea no garantiza FPS ni compatibilidad con dispositivos.
+
+### Verificación de captura compartida en una sesión privada
+
+Compila un ejecutable de pruebas de escritorio con las dos funciones experimentales: `cargo test --release --frozen --features large-output-experimental,shm-capture-experimental --no-run` desde `frost-ui/desktop`. Pasa la ruta absoluta del ejecutable de pruebas de Frost a [`tests/run-virtual-shm.sh`](../../frost-ui/desktop/tests/run-virtual-shm.sh) con `full`. Requiere KWin virtual, XWayland y Mesa por software; crea una sesión aislada y comprueba la ruta exacta de captura, la igualdad RGB a 401×201, cambios recientes, watchdog y limpieza. Nunca ejecutes estas pruebas gráficas omitidas en el escritorio físico. La captura SHM requiere tanto la función de compilación como `FROST_X11_SHM=1`; ante transporte local incompatible o respuesta inválida, vuelve a la captura GetImage reciente. No implementa subida por SHM ni cero copias en GPU. La prueba aislada por software no acredita presentación física ni mejoras de FPS.
 
 ### GPU y sesión gráfica pendientes
 

@@ -154,7 +154,7 @@ impl<C, R> Endpoint<C, R> {
 
     // Injectable clock for deterministic pure tests. Production uses the
     // exact Instant from the owner, not a second clock or a guessed FPS.
-    fn serve_with_clock(
+    pub(super) fn serve_with_clock(
         self,
         mut process: impl FnMut(&Job, C) -> (Option<Vec<u8>>, R),
         mut clock: impl FnMut(Instant) -> Duration,

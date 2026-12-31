@@ -64,7 +64,7 @@ impl Gpu {
             (w, h),
             slots,
             grid,
-            self.adapter.limits,
+            self.opening.reservation_limits(self.adapter.limits),
             self.objects.frames.mapped_bytes,
             self.pending.is_pending(),
         )?;
@@ -94,6 +94,35 @@ impl Gpu {
         Ok(decision)
     }
 
+    /// Explicit deferred-only release at a session/geometry boundary. The
+    /// caller must stop submitting and first poll any outstanding fence.
+    /// No waiting, no new allocation, and no use of freed data. The descriptor
+    /// is not usable until ensure_capacity creates/binds a replacement. A
+    /// failed command-pool reset leaves the old reservation unchanged.
+    /// Return Frost's former allocation size, NOT memory reclaimed by the OS.
+    pub fn release_idle_frames(&mut self) -> Result<u64> {
+        self.opening.ensure_releasable(self.pending.is_pending())?;
+        if self.objects.frames.mapped_bytes == 0 {
+            self.cached_source = None;
+            self.previous = None;
+            self.prepared = None;
+            return Ok(0);
+        }
+        unsafe {
+            self.device.reset_command_pool(
+                self.objects.commands,
+                vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+            )?;
+        }
+        self.cached_source = None;
+        self.previous = None;
+        self.prepared = None;
+        let old = std::mem::take(&mut self.objects.frames);
+        let released = old.allocation_bytes;
+        drop(old);
+        Ok(released)
+    }
+
     /// Descriptor-visible bytes, excluding any allocation-only padding.
     pub fn mapped_bytes(&self) -> u64 {
         self.objects.frames.mapped_bytes
@@ -120,6 +149,16 @@ impl Gpu {
         );
         let req = requirements.memory_requirements;
         next.allocation_bytes = req.size;
+        if let Some(ceiling) = self.opening.frame_ceiling() {
+            // Aligned driver sizes, irrespective of old/new heap identity.
+            // No extra memory is allocated if the static ceiling would be
+            // exceeded. Explicit release when idle can avoid coexistence.
+            capacity::check_bounded_peak(
+                req.size,
+                self.objects.frames.allocation_bytes,
+                ceiling,
+            )?;
+        }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
         let measured = self.adapter.memory_budget_supported;
