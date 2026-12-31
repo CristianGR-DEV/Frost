@@ -1,7 +1,7 @@
 //! X11-only, focused at expiry, fixed EWMH client. Never read pixels from the root,
 //! a frame window, another client or the composited desktop.
 #[cfg(feature = "large-output-experimental")]
-use crate::live::optical_capacity::open as open_optical;
+use crate::live::optical_capacity::open_on as open_optical;
 use crate::{
     hud,
     live::{
@@ -22,8 +22,14 @@ use frost_frame_stats::{
 };
 use frost_render::Outcome;
 #[cfg(not(feature = "large-output-experimental"))]
-use frost_vulkan_demo::gpu::run as open_optical;
+fn open_optical(pin: Option<DeviceKey>, render: impl FnOnce(&mut gpu::Gpu) -> Result<()>) -> Result<()> {
+    match pin {
+        Some(key) => gpu::run_on(key, None, render),
+        None => gpu::run(render),
+    }
+}
 use frost_vulkan_demo::{
+    adapters::DeviceKey,
     gpu,
     live_budget::{
         BudgetInputs, CostEstimate, DeliveryEvidence, DeliveryMetric, DeliveryRate,
@@ -107,6 +113,41 @@ fn runtime_fallback_requires_confirmed_hide() {
     assert!(refused.to_string().contains("no se reinicia"));
 }
 
+enum CadenceBackend<'a> {
+    Synchronous(&'a mut gpu::Gpu),
+    #[cfg(feature = "async-x2-experimental")]
+    Asynchronous(&'a mut async_x2::Worker),
+}
+impl CadenceBackend<'_> {
+    fn is_async(&self) -> bool {
+        match self {
+            Self::Synchronous(_) => false,
+            #[cfg(feature = "async-x2-experimental")]
+            Self::Asynchronous(_) => true,
+        }
+    }
+}
+
+// No overlay remains when the async owner retires. Preserve accumulated
+// counters and requested adapter, but do not report an active FG device.
+fn clear_async_live_state(stats: &mut Stats) {
+    stats.output = None;
+    stats.processing = None;
+    stats.capture_size = None;
+    stats.effective_filter = None;
+    stats.health = CaptureHealth::HiddenTarget;
+    stats.rolling = None;
+    stats.calibrating_baseline = false;
+    stats.baseline_fps = None;
+    stats.processed_copy_fps = None;
+    stats.baseline_original_latency_p95 = None;
+    stats.processed_original_latency_p95 = None;
+    stats.pilot_lookahead = None;
+    stats.fg_device = None;
+    stats.budget_report = None;
+    stats.diagnostics = None;
+}
+
 // Both openers invoke the callback synchronously, only after device setup.
 // Once playback starts, propagate every error without restarting capture.
 fn finish_open(
@@ -131,11 +172,15 @@ fn finish_open(
 }
 
 fn play_optical_or_originals(
+    pin: Option<DeviceKey>,
     render: impl FnOnce(&mut gpu::Gpu) -> Result<()>,
     originals: impl FnOnce(&'static str) -> Result<()>,
 ) -> Result<()> {
     let mut started = false;
-    let result = open_optical(|device| {
+    let result = open_optical(pin, |device| {
+        if pin.is_some_and(|key| key != device.adapter().key) {
+            return Err("Cambió la identidad de la GPU".into());
+        }
         started = true;
         device.set_live();
         render(device)
@@ -298,6 +343,7 @@ fn exact_class(raw: &[u8]) -> Option<String> {
 }
 
 pub struct Target {
+    pin: Option<DeviceKey>,
     dead: std::cell::Cell<bool>,
     invalidated: std::cell::Cell<bool>,
     redirected: std::cell::Cell<bool>,
@@ -364,6 +410,7 @@ impl Target {
             .check()?;
         }
         let target = Self {
+            pin: None,
             d,
             id,
             dead: std::cell::Cell::new(false),
@@ -1379,6 +1426,11 @@ impl Target {
         plan: Plan,
         fg: bool,
     ) -> std::result::Result<(), String> {
+        self.run_on(stop, stats, hud, plan, fg, None)
+    }
+    pub fn run_on(mut self, stop: &Arc<AtomicBool>, stats: &Arc<Mutex<Stats>>,
+        hud: &hud::Overlay, plan: Plan, fg: bool, pin: Option<DeviceKey>) -> std::result::Result<(), String> {
+        self.pin = pin;
         #[cfg(feature = "large-output-experimental")]
         if fg && !self
             .wait_for_optical_target(stop, stats, plan)
@@ -1388,13 +1440,14 @@ impl Target {
         }
         let result = if fg {
             #[cfg(test)]
-            if std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
+            if pin.is_none() && std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
                 return self
                     .play(stop, stats, hud, plan, true, None, None, None)
                     .map_err(|e| e.to_string());
             }
             {
                 play_optical_or_originals(
+                    pin,
                     |device| self.play(stop, stats, hud, plan, true, Some(device), None, None),
                     |reason| self.play(stop, stats, hud, plan, false, None, None, Some(reason)),
                 )
@@ -1412,8 +1465,13 @@ impl Target {
         plan: Plan,
         options: GenerationOptions,
     ) -> std::result::Result<(), String> {
+        self.run_with_on(stop, stats, hud, plan, options, None)
+    }
+    pub fn run_with_on(mut self, stop: &Arc<AtomicBool>, stats: &Arc<Mutex<Stats>>,
+        hud: &hud::Overlay, plan: Plan, options: GenerationOptions, pin: Option<DeviceKey>) -> std::result::Result<(), String> {
+        self.pin = pin;
         if options.mode == GenerationMode::Off {
-            return self.run(stop, stats, hud, plan, false);
+            return self.run_on(stop, stats, hud, plan, false, pin);
         }
         #[cfg(feature = "large-output-experimental")]
         if !self
@@ -1422,22 +1480,66 @@ impl Target {
         {
             return Ok(());
         }
+        #[cfg(feature = "async-x2-experimental")]
+        if async_x2::requested() && options.mode == GenerationMode::X2
+            && options.policy == GenerationPolicy::MaximizeCopies
+        {
+            // Validate the selected geometry before creating any GPU owner.
+            let Some(rect) = self.rect(None).map_err(|e| e.to_string())? else {
+                return Ok(());
+            };
+            let resolved = plan.resolve_window(rect.size).map_err(|e| e.to_string())?;
+            if resolved.input.width > 1280 || resolved.input.height > 720 {
+                return self.play(stop, stats, hud, plan, false, None, None,
+                    Some("FG asíncrona requiere procesamiento de hasta 1280×720"))
+                    .map_err(|e| e.to_string());
+            }
+            let mut worker = match async_x2::pinned_key(pin).and_then(|key| async_x2::Worker::spawn(key, options)) {
+                Ok(worker) => worker,
+                Err(reason) => {
+                    eprintln!("FROST_ASYNC_X2 unavailable: {reason}");
+                    return self.play(stop, stats, hud, plan, false, None, None,
+                        Some("FG asíncrona no disponible"))
+                        .map_err(|e| e.to_string());
+                }
+            };
+            let result = self.play_cadenced(stop, stats, hud, plan, options,
+                CadenceBackend::Asynchronous(&mut worker));
+            // Surface and capture loop have now unwound, including typed
+            // memory fallback. Publish hidden status even on an early error
+            // before a potentially slow worker teardown. Only HERE join.
+            {
+                let mut state = stats.lock().unwrap();
+                clear_async_live_state(&mut state);
+                if let Err(reason) = &result {
+                    if let Some(fallback) = reason.downcast_ref::<FgFallback>() {
+                        state.generation_fallback = Some(fallback.label);
+                    }
+                }
+            }
+            drop(worker);
+            return finish_open(true, result, |reason|
+                self.play(stop, stats, hud, plan, false, None, None, Some(reason)))
+                .map_err(|e| e.to_string());
+        }
         if options.mode == GenerationMode::X2 && options.policy == GenerationPolicy::MaximizeCopies
         {
             #[cfg(test)]
-            if std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
+            if pin.is_none() && std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
                 return self
                     .play(stop, stats, hud, plan, true, None, Some(options), None)
                     .map_err(|e| e.to_string());
             }
             return play_optical_or_originals(
+                pin,
                 |device| self.play(stop, stats, hud, plan, true, Some(device), Some(options), None),
                 |reason| self.play(stop, stats, hud, plan, false, None, None, Some(reason)),
             )
             .map_err(|e| e.to_string());
         }
         let result = play_optical_or_originals(
-            |device| self.play_cadenced(stop, stats, hud, plan, options, device),
+            pin,
+            |device| self.play_cadenced(stop, stats, hud, plan, options, CadenceBackend::Synchronous(device)),
             |reason| self.play(stop, stats, hud, plan, false, None, None, Some(reason)),
         );
         result.map_err(|e| e.to_string())
@@ -1450,13 +1552,21 @@ impl Target {
         hud: &hud::Overlay,
         plan: Plan,
         options: GenerationOptions,
-        device: &mut gpu::Gpu,
+        mut backend: CadenceBackend<'_>,
     ) -> Result<()> {
         if !self.events()? {
             return Ok(());
         }
         self.redirect_once()?;
-        let mut stats = Stats::default();
+        let mut stats = Stats {
+            requested_gpu: self.pin,
+            fg_device: match &backend {
+                CadenceBackend::Synchronous(device) => Some(device.adapter().key),
+                #[cfg(feature = "async-x2-experimental")]
+                CadenceBackend::Asynchronous(worker) => worker.opened_key(),
+            },
+            ..Stats::default()
+        };
         let clock = Instant::now();
         let mut require_motion = false;
         let mut surface_epoch = 0u64;
@@ -1477,9 +1587,19 @@ impl Target {
             self.invalidated.set(false);
             let (resolved, queue_budget) = self.cadence_memory(rect, plan, options)?;
             #[cfg(feature = "large-output-experimental")]
-            if !self.prepare_optical(rect, resolved, options.mode, device, stop)? {
-                thread::sleep(Duration::from_millis(10));
-                continue;
+            match &mut backend {
+                CadenceBackend::Synchronous(device) => {
+                    if !self.prepare_optical(rect, resolved, options.mode, device, stop)? {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                }
+                #[cfg(feature = "async-x2-experimental")]
+                CadenceBackend::Asynchronous(_) => {
+                    if resolved.input.width > 1280 || resolved.input.height > 720 {
+                        return Err(memory_fallback("async X2 pilot geometry exceeds bounded processing"));
+                    }
+                }
             }
             let Some(mut view) = Surface::new_validated(
                 self,
@@ -1496,17 +1616,44 @@ impl Target {
                 continue;
             };
             surface_epoch = surface_epoch.saturating_add(1);
-            let mut diag = Diagnostics::new("cadenced", surface_epoch, &stats);
-            let mut budget = BudgetBridge::new(Some(options), surface_epoch == 1);
+            let async_mode = backend.is_async();
+            let mut diag = match &backend {
+                CadenceBackend::Synchronous(_) => Diagnostics::new("cadenced", surface_epoch, &stats),
+                #[cfg(feature = "async-x2-experimental")]
+                CadenceBackend::Asynchronous(_) => Diagnostics::new_pinned("async_x2", surface_epoch, &stats),
+            };
+            let mut budget = match &backend {
+                CadenceBackend::Synchronous(_) => BudgetBridge::new(Some(options), surface_epoch == 1),
+                #[cfg(feature = "async-x2-experimental")]
+                CadenceBackend::Asynchronous(_) => BudgetBridge::matched_async(options),
+            };
+            stats.pilot_lookahead = async_mode.then_some(options.delay);
+            #[cfg(feature = "async-x2-experimental")]
+            let mut trial_original_drops = None;
+            #[cfg(feature = "async-x2-experimental")]
+            let mut trial_started_at: Option<Duration> = None;
             let mut pacer = Pacer::default();
             stats.budget_report = None;
             let mut scratch = Vec::new();
             let internal = view.scaler.plan.input;
             let mut cadence = Cadenced::new_with_budget(options, internal, queue_budget)
                 .ok_or("Cadencia inválida")?;
+            #[cfg(feature = "async-x2-experimental")]
+            if let CadenceBackend::Asynchronous(worker) = &mut backend {
+                if !worker.start_epoch(internal) {
+                    return Err(retire_fg_failure(
+                        memory_fallback("async X2 worker payload reservation declined"),
+                        || view.hide_for_fallback(),
+                    ));
+                }
+            }
             if let Some(b) = &budget {
                 if b.collecting() {
-                    cadence.planner.set_enabled(false);
+                    if async_mode {
+                        cadence.planner.set_delayed_originals_only(true);
+                    } else {
+                        cadence.planner.set_enabled(false);
+                    }
                 }
                 b.publish(&mut stats);
             } else {
@@ -1546,6 +1693,13 @@ impl Target {
                     }
                     displayed = None;
                     last_panel = None;
+                    #[cfg(feature = "async-x2-experimental")]
+                    if let CadenceBackend::Asynchronous(worker) = &mut backend {
+                        if budget.as_ref().is_some_and(|b| !b.collecting()) || worker.in_flight() {
+                            worker.retire_playback(&mut cadence, &mut budget, &mut stats,
+                                "FG asíncrona retirada al interrumpirse la captura");
+                        }
+                    }
                     cadence.planner.pause();
                     cadence.intermediate.clear();
                     if changed {
@@ -1581,89 +1735,132 @@ impl Target {
                     continue;
                 }
                 if changed {
-                    let mut reasons = Vec::new();
-                    let mut report = None;
-                    if let Some((before, _)) = cadence.frames.back() {
-                        pacer.source(at.saturating_sub(*before));
-                    }
-                    let ingested = cadence.ingest(
-                        at,
-                        std::mem::take(&mut scratch),
-                        |a, b, ratios, due| {
-                            let started = Instant::now();
-                            let begun = diag.begin();
-                            let batch = if let Some(budget) = &mut budget {
-                                let deadline = epoch + due.unwrap_or(at);
-                                let request = budget.request(&pacer, deadline, ratios.len() + 1);
-                                let result = device.with_live_budget(
-                                    (a, b),
-                                    (internal.width.into(), internal.height.into()),
-                                    3,
-                                    ratios,
-                                    request,
-                                    &mut budget.policy,
-                                )?;
-                                let actual = budget.policy.report();
-                                diag.busy(actual.busy_percent);
-                                report = Some(actual);
-                                result
-                            } else {
-                                device.with_confidence(
-                                    a,
-                                    b,
-                                    (internal.width.into(), internal.height.into()),
-                                    3,
-                                    ratios,
-                                    gpu::InterpolationOptions::default(),
-                                )?
-                            };
-                            diag.stage(Stage::GpuWall, begun);
-                            let ms = batch.gpu_ms;
-                            if ms > 0. {
-                                pacer.gpu(started.elapsed(), Duration::from_secs_f64(ms / 1000.));
+                    match &mut backend {
+                        CadenceBackend::Synchronous(device) => {
+                            let mut reasons = Vec::new();
+                            let mut report = None;
+                            if let Some((before, _)) = cadence.frames.back() {
+                                pacer.source(at.saturating_sub(*before));
                             }
-                            Ok((
-                                batch
-                                    .slots
-                                    .into_iter()
-                                    .map(|slot| {
-                                        if let Some(reason) = slot.skip_reason {
-                                            reasons.push(reason);
+                            let ingested = cadence.ingest(
+                                at,
+                                std::mem::take(&mut scratch),
+                                |a, b, ratios, due| {
+                                    let started = Instant::now();
+                                    let begun = diag.begin();
+                                    let batch = if let Some(budget) = &mut budget {
+                                        let deadline = epoch + due.unwrap_or(at);
+                                        let request = budget.request(&pacer, deadline, ratios.len() + 1);
+                                        let result = device.with_live_budget(
+                                            (a, b),
+                                            (internal.width.into(), internal.height.into()),
+                                            3,
+                                            ratios,
+                                            request,
+                                            &mut budget.policy,
+                                        )?;
+                                        let actual = budget.policy.report();
+                                        diag.busy(actual.busy_percent);
+                                        report = Some(actual);
+                                        result
+                                    } else {
+                                        device.with_confidence(
+                                            a,
+                                            b,
+                                            (internal.width.into(), internal.height.into()),
+                                            3,
+                                            ratios,
+                                            gpu::InterpolationOptions::default(),
+                                        )?
+                                    };
+                                    diag.stage(Stage::GpuWall, begun);
+                                    let ms = batch.gpu_ms;
+                                    if ms > 0. {
+                                        pacer.gpu(started.elapsed(), Duration::from_secs_f64(ms / 1000.));
+                                    }
+                                    Ok((
+                                        batch
+                                            .slots
+                                            .into_iter()
+                                            .map(|slot| {
+                                                if let Some(reason) = slot.skip_reason {
+                                                    reasons.push(reason);
+                                                }
+                                                slot.outcome
+                                            })
+                                            .collect(),
+                                        ms,
+                                    ))
+                                },
+                                &mut stats,
+                                Some(&mut tracker),
+                                || epoch.elapsed(),
+                            );
+                            if let Err(reason) = ingested {
+                                let error = retire_fg_failure(reason, || view.hide_for_fallback());
+                                if let Some(fallback) = error.downcast_ref::<FgFallback>() {
+                                    // Only after hide; never contend with the watchdog.
+                                    if let Ok(mut state) = shared.try_lock() {
+                                        state.output = None;
+                                        state.processing = None;
+                                        state.capture_size = None;
+                                        state.effective_filter = None;
+                                        state.rolling = None;
+                                        state.health = CaptureHealth::Reacquiring;
+                                        state.generation_fallback = Some(fallback.label);
+                                    }
+                                }
+                                return Err(error);
+                            }
+                            if let Some(report) = report {
+                                if let Some(b) = &mut budget {
+                                    b.report(epoch.elapsed(), report);
+                                }
+                                stats.budget_report = Some(report);
+                            }
+                            for reason in reasons {
+                                note_skip_reason(&mut stats, reason);
+                            }
+                        }
+                        #[cfg(feature = "async-x2-experimental")]
+                        CadenceBackend::Asynchronous(worker) => {
+                            if let Some((before, _)) = cadence.frames.back() {
+                                pacer.source(at.saturating_sub(*before));
+                            }
+                            let pair = cadence.plan_ingest(at, std::mem::take(&mut scratch),
+                                &mut stats, Some(&mut tracker));
+                            if cadence.memory_pressure() {
+                                worker.retire();
+                                return Err(retire_fg_failure(
+                                    memory_fallback("async cadence original queue full"),
+                                    || view.hide_for_fallback(),
+                                ));
+                            }
+                            if let Some(pair) = pair {
+                                if let Some(b) = &budget {
+                                    if !b.collecting() && !worker.retired() {
+                                        if let Err(reason) = worker.offer_planned(
+                                            pair, internal, epoch, at, &pacer, b,
+                                        ) {
+                                            note_skip_reason(&mut stats, reason);
+                                            // try_send disconnection already retires transport;
+                                            // also retire planner/evidence, not endless dead jobs.
+                                            if worker.retired() {
+                                                worker.retire_playback(&mut cadence, &mut budget, &mut stats,
+                                                    "FG asíncrona no disponible; originales con escalado");
+                                            }
                                         }
-                                        slot.outcome
-                                    })
-                                    .collect(),
-                                ms,
-                            ))
-                        },
-                        &mut stats,
-                        Some(&mut tracker),
-                        || epoch.elapsed(),
-                    );
-                    if let Err(reason) = ingested {
-                        let error = retire_fg_failure(reason, || view.hide_for_fallback());
-                        if let Some(fallback) = error.downcast_ref::<FgFallback>() {
-                            // Only after hide; never contend with the watchdog.
-                            if let Ok(mut state) = shared.try_lock() {
-                                state.output = None;
-                                state.processing = None;
-                                state.capture_size = None;
-                                state.effective_filter = None;
-                                state.rolling = None;
-                                state.health = CaptureHealth::Reacquiring;
-                                state.generation_fallback = Some(fallback.label);
+                                    }
+                                }
                             }
                         }
-                        return Err(error);
                     }
-                    if let Some(report) = report {
-                        if let Some(b) = &mut budget {
-                            b.report(epoch.elapsed(), report);
-                        }
-                        stats.budget_report = Some(report);
-                    }
-                    for reason in reasons {
-                        note_skip_reason(&mut stats, reason);
+                }
+                #[cfg(feature = "async-x2-experimental")]
+                if let CadenceBackend::Asynchronous(worker) = &mut backend {
+                    if !worker.retired() {
+                        worker.drain(&mut cadence, &mut budget, &mut pacer, &mut tracker,
+                            &mut stats, &mut diag, epoch.elapsed());
                     }
                 }
                 let panel = hud.lock().unwrap().clone();
@@ -1674,7 +1871,38 @@ impl Target {
                 };
                 let mut acknowledge_panel = true;
                 let now = epoch.elapsed();
-                if let Some((kind, source_at, pixels, id)) = cadence.next(now, &mut stats) {
+                #[allow(unused_mut)]
+                let mut due = cadence.next_frame(now);
+                #[allow(unused_mut)]
+                let mut guarded_drop = false;
+                #[cfg(feature = "async-x2-experimental")]
+                if async_mode {
+                    if let Some(frame) = due.as_ref().filter(|f| f.slot.kind == Kind::Generated) {
+                        // Compare pixels BEFORE the final fresh deadline
+                        // check; a full RGB comparison can itself consume
+                        // a meaningful part of a low-resource copy budget.
+                        let repeated = displayed.as_deref() == Some(frame.pixels.as_ref());
+                        if repeated || !async_x2::permit_output(
+                            &cadence, frame.slot, internal, surface_epoch, epoch, options,
+                            &pacer, stop.load(Relaxed) || self.invalidated.get() || view.watch_tripped(),
+                        ) {
+                            cadence.extra_generated += 1;
+                            note_skip_reason(&mut stats, if repeated {
+                                gpu::SkipReason::Repeated
+                            } else {
+                                gpu::SkipReason::Deadline
+                            });
+                            due = None;
+                            guarded_drop = true;
+                            acknowledge_panel = false;
+                        }
+                    }
+                }
+                if let Some(frame) = due {
+                    let kind = frame.slot.kind;
+                    let source_at = if kind == Kind::Real { frame.slot.left } else { frame.slot.right };
+                    let pixels = frame.pixels;
+                    let id = frame.id;
                     let copied = Instant::now();
                     if stop.load(Relaxed)
                         || !view.show_measured(
@@ -1684,6 +1912,12 @@ impl Target {
                             Some(&mut diag),
                         )?
                     {
+                        if async_mode {
+                            match kind {
+                                Kind::Real => cadence.extra_real += 1,
+                                Kind::Generated => cadence.extra_generated += 1,
+                            }
+                        }
                         break 'surface;
                     }
                     pacer.copied(copied.elapsed());
@@ -1714,7 +1948,7 @@ impl Target {
                     stats.effective_filter = Some(view.scaler.plan.effective_filter());
                     stats.health = view.health;
                     displayed = Some(pixels);
-                } else if changed {
+                } else if changed && !guarded_drop {
                     if displayed.is_some() {
                         match view.repaint(panel.as_deref(), &diag)? {
                             Repaint::Done => {}
@@ -1730,18 +1964,73 @@ impl Target {
                 stats.dropped_originals = real_before + real;
                 stats.dropped_generations = gen_before + gen;
                 stats.dropped = stats.dropped_originals + stats.dropped_generations;
+                #[cfg(feature = "async-x2-experimental")]
+                if trial_original_drops.is_some_and(|baseline| real > baseline) {
+                    if let CadenceBackend::Asynchronous(worker) = &mut backend {
+                        if !worker.retired() {
+                            worker.retire_playback(&mut cadence, &mut budget, &mut stats,
+                                "FG asíncrona retirada: pérdida conocida de original");
+                        }
+                    }
+                }
                 let now = epoch.elapsed();
                 record_cadence_drops(&cadence, &mut tracker, now, &mut seen_drops);
                 tracker.backlog(now, cadence.planner.pending());
                 if let Some(b) = &mut budget {
                     if b.sample(now, &mut tracker, &mut stats)? {
-                        cadence.planner.set_enabled(true);
+                        if async_mode {
+                            // Keep the delayed-original lookahead and all
+                            // queued originals across the matched baseline.
+                            cadence.planner.set_delayed_originals_only(false);
+                            #[cfg(feature = "async-x2-experimental")]
+                            {
+                                trial_original_drops = Some(cadence.drop_counts().0);
+                                trial_started_at = Some(now);
+                            }
+                        } else {
+                            cadence.planner.set_enabled(true);
+                        }
                         cadence.intermediate.clear();
-                        device.reset_live_epoch();
+                        match &mut backend {
+                            CadenceBackend::Synchronous(device) => { device.reset_live_epoch(); }
+                            #[cfg(feature = "async-x2-experimental")]
+                            CadenceBackend::Asynchronous(_) => {}
+                        }
                     }
                     b.publish(&mut stats);
                 } else {
                     stats.rolling = tracker.sample(now, false);
+                }
+                #[cfg(feature = "async-x2-experimental")]
+                if now >= Duration::from_secs(8) && budget.as_ref().is_some_and(|b| b.collecting()) {
+                    if let CadenceBackend::Asynchronous(worker) = &mut backend {
+                        if !worker.retired() {
+                            worker.retire_playback(&mut cadence, &mut budget, &mut stats,
+                                "FG asíncrona retirada: referencia no disponible en ocho segundos; originales con retardo");
+                        }
+                    }
+                }
+                #[cfg(feature = "async-x2-experimental")]
+                if trial_started_at.is_some_and(|start| now.saturating_sub(start) >= Duration::from_secs(5)) {
+                    // Initial admission is bounded in time, not just attempts.
+                    // Continue only with an actual, current, clean improvement.
+                    let verified = async_x2::latency_limit(options).ok().is_some_and(|(_, cap)| {
+                        budget.as_ref().is_some_and(|b| b.baseline.zip(b.processed)
+                            .is_some_and(|(base, out)| out.fps >= base.fps * 1.2
+                                && out.latency_p95.is_some_and(|p95| p95 <= cap)))
+                    });
+                    if !verified {
+                        if let CadenceBackend::Asynchronous(worker) = &mut backend {
+                            if !worker.retired() {
+                                worker.retire_playback(&mut cadence, &mut budget, &mut stats,
+                                    "FG asíncrona retirada: mejora no verificada en cinco segundos");
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "async-x2-experimental")]
+                if let CadenceBackend::Asynchronous(worker) = &backend {
+                    stats.fg_device = worker.opened_key();
                 }
                 stats.diagnostics = diag.sample(&stats, false);
                 *shared.lock().unwrap() = stats;
@@ -1773,7 +2062,11 @@ impl Target {
                 stats.health = CaptureHealth::Reacquiring;
             }
             cadence.planner.pause();
-            device.reset_live_epoch();
+            match &mut backend {
+                CadenceBackend::Synchronous(device) => { device.reset_live_epoch(); }
+                #[cfg(feature = "async-x2-experimental")]
+                CadenceBackend::Asynchronous(worker) => worker.retire(),
+            }
             let (real, gen) = cadence.drop_counts();
             stats.dropped_originals = real_before + real;
             stats.dropped_generations = gen_before + gen;
@@ -1783,6 +2076,15 @@ impl Target {
             tracker.backlog(now, 0);
             stats.rolling = tracker.sample(now, true);
             stats.diagnostics = diag.sample(&stats, true);
+            // Pilot deliberately uses just one surface epoch. No new
+            // capture/scaler payload while old GPU resources may remain.
+            if async_mode {
+                // Publish termination before Worker::Drop can wait for GPU
+                // reclamation. Preserve cumulative counters and final log.
+                clear_async_live_state(&mut stats);
+                *shared.lock().unwrap() = stats;
+                return Ok(());
+            }
             *shared.lock().unwrap() = stats;
         }
         Ok(())
@@ -1803,7 +2105,9 @@ impl Target {
             return Ok(());
         }
         self.redirect_once()?;
-        let mut stats = Stats { generation_fallback: fallback, ..Stats::default() };
+        let mut stats = Stats { requested_gpu: self.pin,
+            fg_device: device.as_deref().map(|g| g.adapter().key),
+            generation_fallback: fallback, ..Stats::default() };
         if fallback.is_some() {
             *shared.lock().unwrap() = stats;
         }
@@ -2176,6 +2480,8 @@ struct BudgetBridge {
     first_trial_source: bool,
     trial_started: Option<Duration>,
     last_evidence: Option<Duration>,
+    strict_delayed: bool,
+    processed_original_latency: Option<Duration>,
 }
 impl BudgetBridge {
     fn new(options: Option<GenerationOptions>, _baseline_valid: bool) -> Option<Self> {
@@ -2194,8 +2500,17 @@ impl BudgetBridge {
             first_trial_source: false,
             trial_started: None,
             last_evidence: None,
+            strict_delayed: false,
+            processed_original_latency: None,
         })
     }
+    #[cfg(feature = "async-x2-experimental")]
+    fn matched_async(options: GenerationOptions) -> Option<Self> {
+        let mut bridge = Self::new(Some(options), false)?;
+        bridge.strict_delayed = true;
+        Some(bridge)
+    }
+
     fn collecting(&self) -> bool {
         self.baseline.is_none()
     }
@@ -2203,6 +2518,8 @@ impl BudgetBridge {
         stats.calibrating_baseline = self.collecting();
         stats.baseline_fps = self.baseline.map(|b| b.fps);
         stats.processed_copy_fps = self.processed.map(|b| b.fps);
+        stats.baseline_original_latency_p95 = self.baseline.and_then(|b| b.latency_p95);
+        stats.processed_original_latency_p95 = self.processed_original_latency;
     }
     fn report(&mut self, now: Duration, report: frost_vulkan_demo::live_budget::LiveBudgetReport) {
         if matches!(
@@ -2213,6 +2530,7 @@ impl BudgetBridge {
             // policy cooldown a real GPU submission starts a fresh window.
             self.trial_started = None;
             self.processed = None;
+            self.processed_original_latency = None;
             self.last_evidence = None;
         } else if report.dispatched && self.trial_started.is_none() {
             self.trial_started = Some(now);
@@ -2231,8 +2549,13 @@ impl BudgetBridge {
         if !self.collecting() {
             let fresh = tracker.due(now);
             stats.rolling = tracker.sample(now, false);
-            if fresh && tracker.sampled_at(now) {
-                self.observe(now, stats.rolling);
+            if fresh {
+                if tracker.sampled_at(now) {
+                    self.observe(now, stats.rolling);
+                } else if self.strict_delayed {
+                    self.processed = None;
+                    self.processed_original_latency = None;
+                }
             }
             return Ok(false);
         }
@@ -2241,7 +2564,25 @@ impl BudgetBridge {
         let Evidence::Ready(reference) = evidence else {
             return Ok(false);
         };
-        if !tracker.reset(now) {
+        // The asynchronous pilot uses a matched delayed-original baseline.
+        // Compare original-only capture-to-copy latency, never a percentile
+        // diluted by a generated frame's newer capture timestamp.
+        let baseline_latency = if self.strict_delayed {
+            let Some(latency) = snapshot
+                .filter(|s| s.real_submitted.complete && s.real_capture_to_submit.missing == 0)
+                .and_then(|s| s.real_capture_to_submit.samples.p95)
+            else {
+                return Ok(false);
+            };
+            Some(latency)
+        } else {
+            None
+        };
+        // A matched delayed baseline retains pending original captures.
+        // Resetting this tracker's capture epoch would reject their later
+        // real copies (capture timestamp before new epoch). Full post-dispatch
+        // windows below keep baseline and trial measurements independent.
+        if !self.strict_delayed && !tracker.reset(now) {
             return Err("No se pudo iniciar una época de medición".into());
         }
         self.baseline = Some(DeliveryRate {
@@ -2249,10 +2590,11 @@ impl BudgetBridge {
             fps: reference.copies_per_second,
             window: reference.window,
             metric: DeliveryMetric::SuccessfulCopies,
-            latency_p95: None,
+            latency_p95: baseline_latency,
         });
         self.trial_started = None;
         self.processed = None;
+        self.processed_original_latency = None;
         self.last_evidence = None;
         self.first_trial_source = true;
         stats.rolling = None;
@@ -2273,9 +2615,17 @@ impl BudgetBridge {
         let Some(s) = snapshot.filter(|s| {
             s.span >= Duration::from_secs(1) && s.submitted.complete && s.source.complete
         }) else {
+            if self.strict_delayed {
+                self.processed = None;
+                self.processed_original_latency = None;
+            }
             return false;
         };
         let Some(fps) = s.submitted.per_second else {
+            if self.strict_delayed {
+                self.processed = None;
+                self.processed_original_latency = None;
+            }
             return false;
         };
         // Only a full post-dispatch window qualifies as active evidence. A
@@ -2290,13 +2640,50 @@ impl BudgetBridge {
         {
             return false;
         }
+        let latency = if self.strict_delayed {
+            let real = s.real_capture_to_submit.samples.p95;
+            let aggregate = s.capture_to_submit.samples.p95;
+            let Some((real, aggregate)) = real.zip(aggregate).filter(|_| {
+                s.real_submitted.complete
+                    && s.generated_submitted.complete
+                    && s.generated_submitted.count > 0
+                    && s.real_capture_to_submit.missing == 0
+                    && s.capture_to_submit.missing == 0
+                    && s.drops.complete
+            }) else {
+                // Incomplete/zero-generated observations cannot certify gain.
+                // Discard older good evidence rather than reusing it.
+                self.processed = None;
+                self.processed_original_latency = None;
+                self.last_evidence = Some(now);
+                return false;
+            };
+            let attributed = self.baseline.is_some_and(|base| {
+                s.real_submitted.per_second.is_some_and(|originals| {
+                    let rates = [fps, base.fps, originals];
+                    rates.iter().all(|v| v.is_finite() && *v > 0.)
+                        && s.submitted.count == s.real_submitted.count.saturating_add(s.generated_submitted.count)
+                        && fps >= 1.2 * base.fps.max(originals)
+                })
+            });
+            if !attributed {
+                self.processed = None;
+                self.processed_original_latency = None;
+                self.last_evidence = Some(now);
+                return false;
+            }
+            self.processed_original_latency = Some(real);
+            Some(real.max(aggregate))
+        } else {
+            s.capture_to_submit.samples.p95
+        };
         self.serial = self.serial.saturating_add(1);
         self.processed = Some(DeliveryRate {
             serial: self.serial,
             fps,
             window: s.span,
             metric: DeliveryMetric::SuccessfulCopies,
-            latency_p95: s.capture_to_submit.samples.p95,
+            latency_p95: latency,
         });
         self.last_evidence = Some(now);
         false
@@ -3952,6 +4339,91 @@ mod tests {
         bridge.observe(secs(4000), Some(sample(50., 0)));
         assert!(bridge.processed.is_none());
     }
+    #[cfg(feature = "async-x2-experimental")]
+    #[test]
+    fn matched_async_reference_preserves_pending_original_captures() {
+        let ms = Duration::from_millis;
+        let mut options = GenerationOptions::new(GenerationMode::X2, 60);
+        options.policy = GenerationPolicy::MaximizeCopies;
+        let mut bridge = BudgetBridge::matched_async(options).unwrap();
+        let mut tracker = Tracker::default();
+        let mut stats = Stats::default();
+        let mut ready = false;
+        for t in (0..=2000).step_by(10) {
+            if t % 20 == 0 {
+                assert!(tracker.capture(ms(t)));
+            }
+            if t >= 50 && (t - 50) % 20 == 0 {
+                // Capture and successful original copy are separate times.
+                assert!(tracker.copy_original(ms(t), ms(t - 50)));
+            }
+            if t % 500 == 0 {
+                ready |= bridge.sample(ms(t), &mut tracker, &mut stats).unwrap();
+            }
+        }
+        assert!(ready);
+        assert_eq!(bridge.baseline.unwrap().latency_p95, Some(ms(50)));
+        // A pending real capture from BEFORE the baseline/FG transition is
+        // still a valid real copy, not silently discarded from rolling stats.
+        assert!(tracker.copy_original(ms(2010), ms(1960)));
+    }
+
+    #[cfg(feature = "async-x2-experimental")]
+    #[test]
+    fn strict_async_evidence_never_hides_original_latency_or_stale_gain() {
+        use frost_frame_stats::rolling::{Drops, Latency, Percentiles, Rate, Snapshot};
+        let ms = Duration::from_millis;
+        let mut options = GenerationOptions::new(GenerationMode::X2, 60);
+        options.policy = GenerationPolicy::MaximizeCopies;
+        let mut bridge = BudgetBridge::matched_async(options).unwrap();
+        bridge.baseline = Some(DeliveryRate {
+            serial: 1, fps: 50., window: ms(1000),
+            metric: DeliveryMetric::SuccessfulCopies, latency_p95: Some(ms(50)),
+        });
+        bridge.report(ms(0), frost_vulkan_demo::live_budget::LiveBudgetReport {
+            dispatched: true, ..Default::default()
+        });
+        let rate = |n: usize| Rate { count: n, per_second: Some(n as f64), complete: true };
+        let latency = |value| Latency {
+            missing: 0,
+            samples: Percentiles { samples: 40, p95: Some(ms(value)), ..Default::default() },
+        };
+        let mut snapshot = Snapshot {
+            span: ms(1000), source: rate(40), real_submitted: rate(40),
+            generated_submitted: rate(40), submitted: rate(80),
+            real_capture_to_submit: latency(60), capture_to_submit: latency(50),
+            drops: Drops { complete: true, ..Default::default() },
+            ..Default::default()
+        };
+        bridge.observe(ms(1000), Some(snapshot));
+        assert_eq!(bridge.processed.unwrap().latency_p95, Some(ms(60)));
+        assert_eq!(bridge.processed_original_latency, Some(ms(60)));
+        // A faster source alone must not qualify: 30 baseline to 50+1
+        // is not a 20% generation-attributable gain.
+        bridge.baseline.as_mut().unwrap().fps = 30.;
+        snapshot.real_submitted = rate(50);
+        snapshot.source = rate(50);
+        snapshot.generated_submitted = rate(1);
+        snapshot.submitted = rate(51);
+        bridge.observe(ms(2000), Some(snapshot));
+        assert!(bridge.processed.is_none());
+        // 50 baseline to 40+40 is still a genuine net gain.
+        bridge.baseline.as_mut().unwrap().fps = 50.;
+        snapshot.real_submitted = rate(40);
+        snapshot.source = rate(40);
+        snapshot.generated_submitted = rate(40);
+        snapshot.submitted = rate(80);
+        bridge.observe(ms(3000), Some(snapshot));
+        assert_eq!(bridge.processed.unwrap().fps, 80.);
+        // A strong native FPS alone is not evidence that FG improved output.
+        snapshot.generated_submitted = rate(0);
+        snapshot.real_submitted = rate(80);
+        snapshot.source = rate(80);
+        bridge.observe(ms(4000), Some(snapshot));
+        assert!(bridge.processed.is_none());
+        assert!(bridge.processed_original_latency.is_none());
+    }
+
     #[test]
     fn cadence_batches_and_expires() {
         let size = Resolution {

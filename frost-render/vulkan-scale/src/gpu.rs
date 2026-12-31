@@ -4,6 +4,7 @@ use super::*;
 /// Calls are serialized. Recreate to change geometry or filter.
 pub struct Scaler {
     config: Config,
+    selected_key: Option<DeviceKey>,
     intermediate_bytes: usize,
     nis: Option<NisConfig>,
     instance: Instance,
@@ -23,29 +24,52 @@ pub struct Scaler {
     timer: Option<(vk::QueryPool, u64, f64)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Selection {
+    Pinned(DeviceKey),
+    // Only unit test fixtures may open by index (including software Vulkan).
+    FixtureIndex(usize),
+}
+impl Selection {
+    fn validate(self) -> Result<(), Error> {
+        match self {
+            Self::Pinned(key) => { key.validate().map_err(Error::DevicePin)?; Ok(()) }
+            Self::FixtureIndex(_) if cfg!(test) => Ok(()),
+            Self::FixtureIndex(_) => Err(Error::Unsupported),
+        }
+    }
+}
+
 impl Scaler {
-    /// Explicit device index in Vulkan enumeration order. No implicit fallback.
+    /// Legacy numerical constructor retained for unit tests. Normal builds
+    /// return Unsupported before creating a Vulkan instance. Use new_on.
     pub fn new(config: Config, device_index: usize) -> Result<Self, Error> {
-        Self::new_inner(config, device_index, 0)
+        Self::new_inner(config, Selection::FixtureIndex(device_index), 0)
+    }
+
+    /// Exact, explicit device+driver pin. No implicit GPU substitution.
+    pub fn new_on(config: Config, key: DeviceKey) -> Result<Self, Error> {
+        Self::new_inner(config, Selection::Pinned(key), 0)
     }
 
     pub(crate) fn new_inner(
         config: Config,
-        device_index: usize,
+        selection: Selection,
         intermediate_bytes: usize,
     ) -> Result<Self, Error> {
-        Self::new_variant(config, device_index, intermediate_bytes, None)
+        Self::new_variant(config, selection, intermediate_bytes, None)
     }
 
-    pub(crate) fn new_nis(nis: NisConfig, device_index: usize) -> Result<Self, Error> {
-        Self::new_variant(nis.geometry, device_index, 0, Some(nis))
+    pub(crate) fn new_nis(nis: NisConfig, selection: Selection) -> Result<Self, Error> {
+        Self::new_variant(nis.geometry, selection, 0, Some(nis))
     }
     fn new_variant(
         config: Config,
-        device_index: usize,
+        selection: Selection,
         intermediate_bytes: usize,
         nis: Option<NisConfig>,
     ) -> Result<Self, Error> {
+        selection.validate()?;
         let entry = Entry::linked();
         let info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
         // SAFETY: all create-info chains and slices live through the calls.
@@ -64,7 +88,7 @@ impl Scaler {
                 .input_rgb_bytes
                 .saturating_add(nis::COEFFICIENT_BYTES);
         }
-        let (device, family, props) = match select(&instance, device_index, estimate, nis.is_some())
+        let (device, family, props, _physical, selected_key) = match select(&instance, selection, config, estimate, nis)
         {
             Ok(v) => v,
             Err(e) => {
@@ -75,6 +99,7 @@ impl Scaler {
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mut state = Self {
             config,
+            selected_key,
             intermediate_bytes,
             nis,
             instance,
@@ -95,7 +120,9 @@ impl Scaler {
         };
         #[cfg(test)]
         unsafe {
-            let p = state.instance.enumerate_physical_devices()?[device_index];
+            // The handle returned by select belongs to this exact instance;
+            // do not enumerate again to recover a possibly different GPU.
+            let p = _physical;
             let props = state.instance.get_physical_device_properties(p);
             let bits = state
                 .instance
@@ -115,6 +142,12 @@ impl Scaler {
         }
         state.prepare(family, props)?;
         Ok(state)
+    }
+
+    /// Identity measured on the selected physical device in this instance,
+    /// not an adapter index or UI preference. None only for legacy fixtures.
+    pub fn device_key(&self) -> Option<DeviceKey> {
+        self.selected_key
     }
 
     #[cfg(test)]
@@ -414,28 +447,48 @@ impl Scaler {
 
 fn select(
     instance: &Instance,
-    index: usize,
+    selection: Selection,
+    config: Config,
     estimate: MemoryEstimate,
-    nis: bool,
-) -> Result<(Device, u32, vk::PhysicalDeviceMemoryProperties), Error> {
-    // SAFETY: physical device and family obtained from this live instance.
+    nis: Option<NisConfig>,
+) -> Result<(Device, u32, vk::PhysicalDeviceMemoryProperties, vk::PhysicalDevice, Option<DeviceKey>), Error> {
+    selection.validate()?;
+    // SAFETY: handles and metadata all belong to one live instance snapshot.
     unsafe {
-        let p = *instance
-            .enumerate_physical_devices()?
-            .get(index)
-            .ok_or(Error::Unavailable)?;
-        let info = capabilities::describe(instance, index, p);
+        let physical = instance.enumerate_physical_devices()?;
+        let descriptions: Vec<_> = physical.iter().enumerate()
+            .map(|(index,&p)| capabilities::describe(instance,index,p))
+            .collect();
+        let index = match selection {
+            Selection::Pinned(key) => identity::resolve(key,&descriptions,|d| d.key)
+                .map_err(Error::DevicePin)?,
+            Selection::FixtureIndex(index) => index,
+        };
+        let p = *physical.get(index).ok_or(Error::Unavailable)?;
+        let info = descriptions.get(index).ok_or(Error::Unavailable)?;
         if !info.supports_estimate(estimate) {
             return Err(Error::Unsupported);
         }
+        let pinned = matches!(selection, Selection::Pinned(_));
+        if pinned && !info.pinnable() {
+            return Err(Error::Unsupported);
+        }
         let family = info.compute_family.ok_or(Error::Unsupported)?;
-        if nis {
-            let limits = instance.get_physical_device_properties(p).limits;
-            if limits.max_compute_shared_memory_size < nis::SHARED_BYTES
-                || limits.max_compute_work_group_invocations < nis::LOCAL_SIZE
-                || limits.max_compute_work_group_size[0] < nis::LOCAL_SIZE
-                || limits.max_push_constants_size < 112
-            {
+        if let Some(nis_config) = nis {
+            let [gx,gy] = nis_config.groups();
+            if !info.compute_limits.admits(
+                [nis::LOCAL_SIZE,1,1],[gx,gy,1],112,nis::SHARED_BYTES,3
+            ) {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            if !info.compute_limits.admits(
+                [8,8,1],[config.0[2].div_ceil(8),config.0[3].div_ceil(8),1],40,0,
+                if estimate.intermediate_device_bytes!=0 {3} else {2}
+            ) {
+                return Err(Error::Unsupported);
+            }
+            if pinned && !info.supports_pinned_config(config,estimate) {
                 return Err(Error::Unsupported);
             }
         }
@@ -444,13 +497,15 @@ fn select(
             .queue_priorities(&[1.0])];
         let mut enable =
             vk::PhysicalDevice8BitStorageFeatures::default().storage_buffer8_bit_access(true);
-        let info = vk::DeviceCreateInfo::default()
+        let create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut enable);
         Ok((
-            instance.create_device(p, &info, None)?,
+            instance.create_device(p, &create, None)?,
             family,
             instance.get_physical_device_memory_properties(p),
+            p,
+            info.key,
         ))
     }
 }

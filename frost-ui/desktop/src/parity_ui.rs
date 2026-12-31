@@ -3,6 +3,7 @@ use crate::hud_layout::{Config as HudConfig, MetricId, Position, Preset};
 use crate::{
     cadence_ui::{Rate, Selection, AVAILABLE},
     diagnostics_ui::{Details, Row as DiagnosticRow},
+    gpu_choice::{Choice as GpuChoice, State as GpuState},
     hotkey,
     profile_match::Rule,
 };
@@ -95,6 +96,8 @@ pub enum FocusKey {
     Policy(crate::live::GenerationPolicy),
     Tab(Tab),
     Generation(Generation),
+    Gpu(GpuChoice),
+    GpuRefresh,
     Filter(Filter),
     Input(Input),
     Output(Output),
@@ -151,6 +154,8 @@ pub enum Event {
     PaceLimit(Rate),
     AdaptiveTarget(Rate),
     Policy(crate::live::GenerationPolicy),
+    GpuSelected(GpuChoice),
+    GpuRefresh,
     Filter(Filter),
     Size(SizeMode),
     Input(Input),
@@ -213,6 +218,9 @@ pub struct Snapshot {
     pub pace_limit: Rate,
     pub adaptive_target: Rate,
     pub generation_policy: crate::live::GenerationPolicy,
+    pub gpu: GpuState,
+    pub gpu_storage: &'static str,
+    pub gpu_active: String,
     pub active_mode: Option<String>,
     /// Visible reason when the attached overlay has not received fresh data,
     /// lost its target, or otherwise cannot safely present its latest image.
@@ -237,6 +245,9 @@ pub struct Snapshot {
     pub session: Session,
 }
 impl Snapshot {
+    fn gpu_editable(&self) -> bool {
+        matches!(self.session, Session::Idle | Session::Failed(_)) && !self.gpu.refreshing()
+    }
     pub fn action(&self, event: &Event) -> Option<Action> {
         match (&self.session, event) {
             (Session::Waiting { .. }, Event::Primary | Event::Escape) => Some(Action::Cancel),
@@ -300,6 +311,12 @@ impl Snapshot {
                         .copied()
                         .map(|v| (FocusKey::Output(v), Event::Output(v))),
                 );
+                if self.gpu_editable() {
+                    let mut choices = vec![GpuChoice::Automatic];
+                    choices.extend(self.gpu.inventory.entries().iter().map(|a| GpuChoice::Pinned(a.key)));
+                    items.extend(choices.into_iter().map(|v| (FocusKey::Gpu(v), Event::GpuSelected(v))));
+                    items.push((FocusKey::GpuRefresh, Event::GpuRefresh));
+                }
             }
             Tab::Stats => {
                 items.push((
@@ -728,7 +745,7 @@ fn rejection_hint(reason: &str) -> Option<&'static str> {
             _ if cause.starts_with("La ventana debe caber entera en un monitor activo") =>
                 Some("Coloca la ventana completa en un solo monitor activo."),
             _ if cause.starts_with("Selección Vulkan ambigua.") =>
-                Some("Hay varias GPU Vulkan compatibles. Identifica la deseada con FROST_OPTICAL_KEY."),
+                Some("Hay varias GPU Vulkan compatibles. Elige la GPU de Frost en Inicio."),
             _ if cause.starts_with("ambiguous Vulkan identity:") =>
                 Some("La identidad Vulkan está duplicada. Frost no puede elegir la GPU de forma inequívoca."),
             _ if cause.starts_with("requested Vulkan device/driver unavailable:") =>
@@ -797,6 +814,50 @@ fn glance(s: &Snapshot) -> View {
         .width(Fill)
         .style(|_| surface(1.))
         .into()
+}
+fn gpu_selector(s: &Snapshot) -> View {
+    let editable = s.gpu_editable();
+    let mut choices = vec![(GpuChoice::Automatic, "Automática".to_owned())];
+    choices.extend(
+        s.gpu.inventory.entries().iter().map(|adapter| (
+            GpuChoice::Pinned(adapter.key), adapter.label().to_owned()
+        )),
+    );
+    let mut rows = column![].spacing(5);
+    for group in choices.chunks(2) {
+        let mut line = row![].spacing(5);
+        for (choice, label) in group {
+            line = line.push(control(
+                s, FocusKey::Gpu(*choice), label.clone(),
+                s.gpu.choice == Some(*choice),
+                editable.then_some(Event::GpuSelected(*choice)),
+            ));
+        }
+        rows = rows.push(line);
+    }
+    let mut body = column![
+        row![
+            text(s.gpu.status()).size(14).color(ICE).width(Fill),
+            container(control(
+                s,
+                FocusKey::GpuRefresh,
+                if s.gpu.refreshing() { "Consultando…" } else { "Actualizar" },
+                false,
+                editable.then_some(Event::GpuRefresh),
+            )).width(122),
+        ].spacing(8).align_y(Alignment::Center),
+        rows,
+        note(s.gpu_active.clone()),
+        note("Escalado: CPU en esta versión. Elegir la GPU de Frost no cambia la del juego."),
+        note(s.gpu_storage),
+    ].spacing(5);
+    if let Some(detail) = s.gpu.inventory.detail() {
+        body = body.push(text(detail).size(12).color(AMBER));
+    }
+    if !matches!(s.session, Session::Idle | Session::Failed(_)) {
+        body = body.push(note("Detén Frost antes de cambiar la GPU."));
+    }
+    card("GPU de Frost · todos los perfiles", body, s.transition_progress)
 }
 fn home(s: &Snapshot) -> View {
     let window = s.output == Output::Window;
@@ -960,6 +1021,7 @@ fn home(s: &Snapshot) -> View {
     column![
         row![generation, scaling].spacing(10),
         row![input, capture].spacing(10),
+        gpu_selector(s),
         glance(s)
     ]
     .spacing(10)
@@ -1545,6 +1607,9 @@ mod tests {
             pace_limit: Rate::DEFAULT_LIMIT,
             adaptive_target: Rate::DEFAULT_TARGET,
             generation_policy: Default::default(),
+            gpu: GpuState::default(),
+            gpu_storage: "Preferencia global guardada localmente.",
+            gpu_active: "Generación · sin sesión".into(),
             active_mode: None,
             capture_detail: None,
             input: Input::Small,
@@ -1581,6 +1646,22 @@ mod tests {
             .collect(),
             session: Session::Idle,
         }
+    }
+    #[test]
+    fn gpu_controls_are_only_editable_when_idle() {
+        use frost_vulkan_demo::adapters::DeviceKey;
+        let mut s = fixture();
+        let pin = DeviceKey { device_uuid: [1; 16], driver_uuid: [2; 16] };
+        s.gpu.inventory = crate::gpu_choice::Inventory::ready(
+            vec![crate::gpu_choice::AdapterEntry::new(pin, "Intel".into(), "Driver".into())],
+            Vec::new(),
+        );
+        assert!(s.focus_items().contains(&(FocusKey::Gpu(GpuChoice::Pinned(pin)), Event::GpuSelected(GpuChoice::Pinned(pin)))));
+        assert!(s.focus_items().contains(&(FocusKey::GpuRefresh, Event::GpuRefresh)));
+        s.session = Session::Running("Prueba".into());
+        assert!(!s.gpu_editable());
+        assert!(!s.focus_items().iter().any(|(key, _)| matches!(key, FocusKey::Gpu(_) | FocusKey::GpuRefresh)));
+        let _ = view(s);
     }
     #[test]
     fn action_tracks_host_session() {

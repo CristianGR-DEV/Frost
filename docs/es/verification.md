@@ -20,6 +20,12 @@ Compila un ejecutable de pruebas de escritorio con las dos funciones experimenta
 
 La microprueba opcional de captura usa la misma sesión aislada por software. Compila el ejecutable de pruebas combinado y ejecuta [`tests/run-capture-microbench.sh`](../../frost-ui/desktop/tests/run-capture-microbench.sh) con su ruta absoluta. Realiza 8 calentamientos y 32 fotogramas cambiantes verificados por bloque ABBA, 64 muestras por ruta. Consulta [Pruebas de rendimiento](benchmark.md) para los tiempos. No muestra la capa de salida ni inicializa la generación de fotogramas.
 
+### Selección de dispositivo y trabajador de interpolación opcional
+
+La preferencia gráfica es global y se conserva mediante UUID Vulkan de dispositivo y controlador. La detección física se ejecuta por separado; no demuestra la apertura del dispositivo lógico ni trabajo sostenido. Una selección ausente o ambigua no autoriza usar otra GPU. El dispositivo de generación realmente abierto se informa por separado de la preferencia.
+
+El trabajador experimental X2 requiere la función `async-x2-experimental`, `FROST_ASYNC_X2=1`, X2 con Priorizar copias y una selección estable explícita; el piloto se acota a un intermedio y hasta 1280×720 de procesamiento. La ruta óptica avanzada existente también acepta la selección explícita de la interfaz; la variable de experto `FROST_OPTICAL_KEY` solo se utiliza cuando el llamador no transmite una selección explícita. El piloto mide y limita la latencia incluyendo el retardo de anticipación y compara con una referencia de originales con idéntico retardo. Las pruebas CPU no acreditan el rendimiento físico. El reescalador GPU independiente admite claves estables, pero el escritorio utiliza CPU hasta integrar y validar esa ruta.
+
 ### GPU y sesión gráfica pendientes
 
 Tras revisar el código, ejecuta manualmente la aplicación en una sesión aislada. Prueba Demo, cancela la cuenta atrás y comprueba pérdida de foco, recuperación y parada en una ventana X11 desechable. Registra dispositivo, controlador, ruta activa, resolución, duración y fotogramas capturados, generados y presentados. Separa software y hardware. No ejecutes código de terceros sin revisar en equipos privados.

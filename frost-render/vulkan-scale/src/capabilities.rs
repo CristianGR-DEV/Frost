@@ -37,7 +37,10 @@ pub enum DeviceKind {
 /// driver; they are not allocation guarantees and may fluctuate.
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
+    /// Index of this discovery snapshot only; not a persistent selector.
     pub index: usize,
+    /// Exact matchable device+driver identity; None is not pin-able.
+    pub key: Option<DeviceKey>,
     pub name: String,
     pub kind: DeviceKind,
     pub vendor_id: u32,
@@ -46,6 +49,8 @@ pub struct DeviceInfo {
     pub compute_family: Option<u32>,
     pub storage_buffer_8bit: bool,
     pub max_storage_buffer_bytes: u64,
+    pub max_allocation_bytes: u64,
+    pub compute_limits: ComputeLimits,
     pub host_coherent_heap_bytes: u64,
     pub device_local_heap_bytes: u64,
     /// Sum over unique heaps supporting host-visible/coherent OR device-local.
@@ -64,10 +69,35 @@ impl DeviceInfo {
         self.api_version >= vk::API_VERSION_1_2
             && self.compute_family.is_some()
             && self.storage_buffer_8bit
+            && estimate.input_rgb_bytes > 0
+            && estimate.output_rgb_bytes > 0
             && estimate.largest_buffer_bytes() as u64 <= self.max_storage_buffer_bytes
+            && estimate.largest_buffer_bytes() as u64 <= self.max_allocation_bytes
+            && self.compute_limits.admits([8,8,1],[1,1,1],40,0,
+                if estimate.intermediate_device_bytes!=0 {3} else {2})
             && estimate.host_rgb_bytes() as u64 <= self.host_coherent_heap_bytes
             && estimate.intermediate_device_bytes as u64 <= self.device_local_heap_bytes
             && estimate.total_bytes() as u64 <= self.usable_heap_bytes
+    }
+
+    /// Hardware identity required for production pins. Legacy fixture-index
+    /// tests may still use software Vulkan devices, never user GPU selection.
+    pub fn pinnable(&self) -> bool {
+        self.key.is_some_and(|k| k.validate().is_ok()) &&
+            self.kind != DeviceKind::Cpu &&
+            !self.name.to_ascii_lowercase().contains("llvmpipe") &&
+            !self.name.to_ascii_lowercase().contains("lavapipe")
+    }
+
+    /// Necessary checks for actual nearest/bilinear/FSR1 geometry. Not an
+    /// allocation or performance guarantee; select() repeats on the live
+    /// instance and allocation remains fallible.
+    pub fn supports_pinned_config(&self, config: Config, estimate: MemoryEstimate) -> bool {
+        self.pinnable() && self.supports_estimate(estimate) &&
+            self.compute_limits.admits([8,8,1],
+                [config.0[2].div_ceil(8),config.0[3].div_ceil(8),1],40,0,
+                if estimate.intermediate_device_bytes!=0 {3} else {2}) &&
+            self.intermediate_within_reported_budget(estimate)!=Some(false)
     }
 
     /// Does device-local advisory budget cover the intermediate alone?
@@ -109,7 +139,11 @@ pub(crate) fn describe(instance: &Instance, index: usize, p: vk::PhysicalDevice)
     unsafe {
         let properties = instance.get_physical_device_properties(p);
         let mut storage = vk::PhysicalDevice8BitStorageFeatures::default();
+        let mut id = vk::PhysicalDeviceVulkan11Properties::default();
         if properties.api_version >= vk::API_VERSION_1_2 {
+            instance.get_physical_device_properties2(
+                p, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id),
+            );
             instance.get_physical_device_features2(
                 p,
                 &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut storage),
@@ -173,8 +207,11 @@ pub(crate) fn describe(instance: &Instance, index: usize, p: vk::PhysicalDevice)
             vk::PhysicalDeviceType::CPU => DeviceKind::Cpu,
             _ => DeviceKind::Other,
         };
+        let limits = properties.limits;
+        let key = DeviceKey { device_uuid: id.device_uuid, driver_uuid: id.driver_uuid }.validate().ok();
         DeviceInfo {
             index,
+            key,
             name: CStr::from_ptr(properties.device_name.as_ptr())
                 .to_string_lossy()
                 .into_owned(),
@@ -184,7 +221,18 @@ pub(crate) fn describe(instance: &Instance, index: usize, p: vk::PhysicalDevice)
             api_version: properties.api_version,
             compute_family,
             storage_buffer_8bit: storage.storage_buffer8_bit_access != 0,
-            max_storage_buffer_bytes: u64::from(properties.limits.max_storage_buffer_range),
+            max_storage_buffer_bytes: u64::from(limits.max_storage_buffer_range),
+            max_allocation_bytes: id.max_memory_allocation_size,
+            compute_limits: ComputeLimits {
+                invocations: limits.max_compute_work_group_invocations,
+                group_size: limits.max_compute_work_group_size,
+                group_count: limits.max_compute_work_group_count,
+                push_bytes: limits.max_push_constants_size,
+                shared_bytes: limits.max_compute_shared_memory_size,
+                storage_descriptors: limits.max_per_stage_descriptor_storage_buffers
+                    .min(limits.max_descriptor_set_storage_buffers),
+                bound_sets: limits.max_bound_descriptor_sets,
+            },
             host_coherent_heap_bytes: sum(host_mask),
             device_local_heap_bytes: sum(device_mask),
             usable_heap_bytes: sum(host_mask | device_mask),
@@ -200,6 +248,7 @@ mod tests {
     fn preflight_counts_shared_heap_once_and_budget_is_advisory() {
         let mut device = DeviceInfo {
             index: 0,
+            key: Some(DeviceKey { device_uuid:[1;16], driver_uuid:[2;16] }),
             name: "simulated integrated".into(),
             kind: DeviceKind::Integrated,
             vendor_id: 0,
@@ -208,6 +257,11 @@ mod tests {
             compute_family: Some(0),
             storage_buffer_8bit: true,
             max_storage_buffer_bytes: 128 * 1024 * 1024,
+            max_allocation_bytes: 128 * 1024 * 1024,
+            compute_limits: ComputeLimits {
+                invocations:64,group_size:[8,8,1],group_count:[512,512,1],
+                push_bytes:40,shared_bytes:0,storage_descriptors:3,bound_sets:1,
+            },
             host_coherent_heap_bytes: 100,
             device_local_heap_bytes: 100,
             usable_heap_bytes: 100,
@@ -224,6 +278,19 @@ mod tests {
         };
         assert!(!device.supports_estimate(full));
         assert!(device.supports_estimate(compact));
+        assert!(device.pinnable());
+        let config = Config::new((2,2),(4,4),Filter::Bilinear,Layout::Fit,0).unwrap();
+        assert!(!device.supports_pinned_config(config,compact)); // advisory intermediate exceeds heap budget
+        device.estimated_device_local_available = Some(20);
+        assert!(device.supports_pinned_config(config,compact));
+        device.compute_limits.group_count = [0,512,1];
+        assert!(!device.supports_pinned_config(config,compact));
+        device.compute_limits.group_count = [512,512,1];
+        device.kind = DeviceKind::Cpu;
+        assert!(!device.pinnable());
+        device.kind = DeviceKind::Integrated;
+        assert!(device.pinnable());
+        device.estimated_device_local_available = Some(10);
         assert_eq!(
             device.intermediate_within_reported_budget(compact),
             Some(false)

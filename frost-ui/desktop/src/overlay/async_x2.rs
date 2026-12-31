@@ -8,10 +8,12 @@ pub(super) fn requested() -> bool {
     std::env::var("FROST_ASYNC_X2").as_deref() == Ok("1")
 }
 
-pub(super) fn pinned_key() -> Result<DeviceKey> {
-    let value = std::env::var("FROST_OPTICAL_KEY")
-        .map_err(|_| "async X2 requires explicit FROST_OPTICAL_KEY device and driver UUIDs")?;
-    let key: DeviceKey = value.parse()?;
+pub(super) fn pinned_key(pin: Option<DeviceKey>) -> Result<DeviceKey> {
+    let key = match pin {
+        Some(key) => key,
+        None => std::env::var("FROST_OPTICAL_KEY")
+            .map_err(|_| "async X2 requires explicit device and driver UUIDs")?.parse()?,
+    };
     if key.device_uuid == [0; 16] || key.driver_uuid == [0; 16] {
         return Err("async X2 requires stable device identity".into());
     }
@@ -58,6 +60,8 @@ pub(super) struct Report {
 /// caller's playback function/Surface has unwound; Live's existing outer
 /// worker is retained by the UI until then, preventing a second GPU owner.
 pub(super) struct Worker {
+    key: DeviceKey,
+    opened: Arc<AtomicBool>,
     gate: PairGate,
     owner: pair_transport::Owner<Request, Report>,
     final_stop: Arc<AtomicBool>,
@@ -72,12 +76,18 @@ impl Worker {
         let (owner, endpoint) = pair_transport::channel::<Request, Report>();
         let final_stop = Arc::new(AtomicBool::new(false));
         let stopping = final_stop.clone();
+        let opened = Arc::new(AtomicBool::new(false));
+        let opened_on_worker = opened.clone();
         let thread = thread::Builder::new()
             .name("frost-async-optical".into())
             .spawn(move || {
                 // Callback lives entirely on the GPU thread. Not a shared Gpu,
                 // not a borrowed capture device, and no wait for open on owner.
-                gpu::run_on_bounded_deferred_without_counter(key, |device| {
+                let result = gpu::run_on_bounded_deferred_without_counter(key, |device| {
+                    if device.adapter().key != key {
+                        return Err("Cambió la identidad de la GPU".into());
+                    }
+                    opened_on_worker.store(true, std::sync::atomic::Ordering::Release);
                     device.set_live();
                     let mut policy = LiveBudgetPolicy::new(config)?;
                     let mut prepared = None;
@@ -147,11 +157,15 @@ impl Worker {
                         ))
                     })
                 })
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
+                opened_on_worker.store(false, std::sync::atomic::Ordering::Release);
+                result
             })?;
         // Reserve conservatively two RGB inputs and one output inside the
         // owner's broader CPU QueueBudget. No implicit QHD allocation.
         Ok(Self {
+            key,
+            opened,
             gate: PairGate::new(1280 * 720 * 3 * 3),
             owner,
             final_stop,
@@ -170,12 +184,115 @@ impl Worker {
                 .is_ok()
     }
 
+    pub fn offer_planned(
+        &mut self,
+        pair: PlannedPair,
+        size: Resolution,
+        origin: Instant,
+        now: Duration,
+        pacer: &Pacer,
+        budget: &BudgetBridge,
+    ) -> std::result::Result<(), gpu::SkipReason> {
+        let copy = pacer.copy_worst().ok_or(gpu::SkipReason::BudgetUnavailable)?;
+        let capture = pacer.capture_worst().ok_or(gpu::SkipReason::BudgetUnavailable)?;
+        let slot = pair.slots.first().ok_or(gpu::SkipReason::BudgetUnavailable)?;
+        let reserve = copy.saturating_add(capture).saturating_add(Duration::from_millis(1));
+        let deadline = slot.due.checked_sub(reserve).ok_or(gpu::SkipReason::Deadline)?;
+        let absolute = origin.checked_add(deadline).ok_or(gpu::SkipReason::Deadline)?;
+        let request = budget.request(pacer, absolute, 2);
+        self.offer(pair, size, origin, now, deadline, request)
+    }
+
+    pub fn retire_playback(
+        &mut self,
+        cadence: &mut Cadenced,
+        budget: &mut Option<BudgetBridge>,
+        stats: &mut Stats,
+        reason: &'static str,
+    ) {
+        self.retire();
+        // Keep all queued original slots and the matched lookahead. Cancel
+        // synthetic reservations only; never join on the capture thread.
+        cadence.planner.set_delayed_originals_only(true);
+        cadence.intermediate.clear();
+        *budget = None;
+        stats.calibrating_baseline = false;
+        stats.fg_device = None;
+        stats.generation_fallback = Some(reason);
+        stats.processed_copy_fps = None;
+        stats.processed_original_latency_p95 = None;
+    }
+
+    pub fn drain(
+        &mut self,
+        cadence: &mut Cadenced,
+        budget: &mut Option<BudgetBridge>,
+        pacer: &mut Pacer,
+        tracker: &mut Tracker,
+        stats: &mut Stats,
+        diag: &mut Diagnostics,
+        now: Duration,
+    ) {
+        match self.poll(now, |s| cadence.slot_pending(s)) {
+            pair_transport::Poll::Empty => {}
+            pair_transport::Poll::Disconnected => {
+                self.retire_playback(cadence, budget, stats,
+                    "FG asíncrona no disponible; originales con escalado");
+            }
+            pair_transport::Poll::Finished { ready, report, .. } => {
+                if let Some(report) = report {
+                    diag.busy(report.budget.busy_percent);
+                    diag.record(Stage::GpuWall, report.wall);
+                    if let Some(gpu) = report.budget.gpu_time.filter(|v| !v.is_zero()) {
+                        if report.budget.completed {
+                            pacer.gpu(report.budget.wall, gpu);
+                            let ms = gpu.as_secs_f64()*1000.;
+                            tracker.gpu_ms(now, ms);
+                            stats.gpu_ms += ms;
+                        }
+                    }
+                    if let Some(b) = budget.as_mut() {
+                        b.report(now, report.budget);
+                    }
+                    stats.budget_report = Some(report.budget);
+                    if let Some(reason) = report.reason.or(report.budget.reason) {
+                        note_skip_reason(stats, reason);
+                    }
+                    if matches!(report.budget.reason,
+                        Some(gpu::SkipReason::NoNetGain | gpu::SkipReason::LatencyBudget)) {
+                        self.retire_playback(cadence, budget, stats,
+                            "FG asíncrona retirada: ganancia o latencia insuficiente");
+                        return;
+                    }
+                }
+                match ready {
+                    Ok(ready) => {
+                        cadence.accept_generated(ready.tag.slot, ready.pixels, now,
+                            stats, Some(tracker));
+                    }
+                    Err(super::pair_gate::Reject::EndpointDuplicate) =>
+                        note_skip_reason(stats, gpu::SkipReason::Repeated),
+                    Err(super::pair_gate::Reject::Expired) => {
+                        if report.is_none_or(|r| r.reason != Some(gpu::SkipReason::Deadline)) {
+                            note_skip_reason(stats, gpu::SkipReason::Deadline);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
     pub fn retire(&mut self) {
         self.retired = true;
         self.final_stop.store(true, Relaxed);
-        self.owner.shutdown(&mut self.gate);
+        self.owner.shutdown_discard(&mut self.gate);
     }
 
+    pub fn opened_key(&self) -> Option<DeviceKey> {
+        (!self.retired && self.opened.load(std::sync::atomic::Ordering::Acquire)
+            && self.thread.as_ref().is_some_and(|thread| !thread.is_finished())).then_some(self.key)
+    }
     pub fn retired(&self) -> bool {
         self.retired
     }
@@ -230,6 +347,45 @@ impl Worker {
         }
         result
     }
+}
+
+/// Final owner-side guard. A generated slot's target is not a completion
+/// deadline: reserve at most one software-refresh interval for its copy,
+/// while preserving the measured next-original copy and capture reserve.
+pub(super) fn permit_output(
+    cadence: &Cadenced,
+    slot: Slot,
+    size: Resolution,
+    surface_epoch: u64,
+    origin: Instant,
+    options: GenerationOptions,
+    pacer: &Pacer,
+    cancelled: bool,
+) -> bool {
+    use frost_vulkan_demo::live_budget::{CurrentOutput, UsefulOutput};
+    let Ok((period, _)) = latency_limit(options) else { return false };
+    let Some(slot_deadline) = slot.due.checked_add(period).and_then(|t| origin.checked_add(t))
+        else { return false };
+    let Some(next_original_deadline) = cadence.planner.next_original_deadline()
+        .and_then(|t| origin.checked_add(t)) else { return false };
+    let Some(capture) = pacer.capture_worst() else { return false };
+    let copy = pacer.copy_worst();
+    let now = Instant::now();
+    let size = (usize::from(size.width), usize::from(size.height));
+    UsefulOutput {
+        epoch: surface_epoch,
+        size,
+        slot_deadline,
+        next_original_deadline,
+        generated_copy_cost: copy,
+        original_copy_cost: copy,
+        safety_margin: capture.saturating_add(Duration::from_millis(1)),
+    }.permit(CurrentOutput {
+        epoch: surface_epoch,
+        size,
+        cancelled,
+        original_ready: next_original_deadline <= now,
+    }, now).is_ok()
 }
 
 impl Drop for Worker {

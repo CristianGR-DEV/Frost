@@ -53,10 +53,22 @@ fn select(
 }
 
 pub(crate) fn open(render: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
-    // No implicit index, product-name match or substitution on failure.
-    let pin = std::env::var_os("FROST_OPTICAL_KEY")
-        .map(|v| parse_key(v.to_str().ok_or("FROST_OPTICAL_KEY no es texto válido")?))
-        .transpose()?;
+    open_on(None, render)
+}
+fn launch_pin(explicit: Option<DeviceKey>, legacy: impl FnOnce() -> Result<Option<DeviceKey>>) -> Result<Option<DeviceKey>> {
+    match explicit {
+        Some(key) => Ok(Some(key)),
+        None => legacy(),
+    }
+}
+pub(crate) fn open_on(explicit: Option<DeviceKey>, render: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
+    // The GUI pin wins, even when a stale/malformed expert environment
+    // value is present. Never mutate the process environment.
+    let pin = launch_pin(explicit, || {
+        std::env::var_os("FROST_OPTICAL_KEY")
+            .map(|v| parse_key(v.to_str().ok_or("FROST_OPTICAL_KEY no es texto válido")?))
+            .transpose()
+    })?;
     let (list, rejected) = gpu::adapters()?;
     if list.is_empty() {
         return Err(format!(
@@ -361,4 +373,13 @@ mod tests {
         })
         .unwrap());
     }
+}
+
+
+#[test]
+fn explicit_gui_pin_does_not_consult_legacy_environment() {
+    let key = DeviceKey { device_uuid: [1;16], driver_uuid: [2;16] };
+    assert_eq!(launch_pin(Some(key), || panic!("stale environment was read")).unwrap(), Some(key));
+    assert_eq!(launch_pin(None, || Ok(Some(key))).unwrap(), Some(key));
+    assert!(launch_pin(None, || Err("invalid legacy pin".into())).is_err());
 }

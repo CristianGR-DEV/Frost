@@ -66,9 +66,9 @@ pub struct Request {
     pub input: (u32, u32),
     pub output: (u32, u32),
     pub mode: Mode,
-    /// Explicit Vulkan enumeration index, obtained by a future device selector.
+    /// Exact device+driver pin, matching the optical selector's UUID pair.
     /// None means no permission to initialize the GPU at all.
-    pub device: Option<usize>,
+    pub device: Option<gpu::DeviceKey>,
     pub fallback: Fallback,
 }
 #[derive(Debug)]
@@ -181,16 +181,16 @@ impl SpatialScaler {
         // resources or retries a poisoned backend during playback.
         let fallback = request.cpu_fallback()?;
         let gpu = match request.device {
-            Some(index) => match request.mode {
+            Some(key) => match request.mode {
                 Mode::Fsr1 { rcas_stops } => {
-                    gpu::Fsr1Scaler::new(request.input, request.output, rcas_stops, index)
+                    gpu::Fsr1Scaler::new_on(request.input, request.output, rcas_stops, key)
                         .map(|scaler| (Backend::Fsr1(scaler), Effective::Fsr1))
                         .map_err(Error::Gpu)
                 }
-                Mode::Nearest { .. } => gpu::Scaler::new(config, index)
+                Mode::Nearest { .. } => gpu::Scaler::new_on(config, key)
                     .map(|scaler| (Backend::Gpu(scaler), Effective::GpuNearest))
                     .map_err(Error::Gpu),
-                Mode::Bilinear { .. } => gpu::Scaler::new(config, index)
+                Mode::Bilinear { .. } => gpu::Scaler::new_on(config, key)
                     .map(|scaler| (Backend::Gpu(scaler), Effective::GpuBilinear))
                     .map_err(Error::Gpu),
             },
@@ -221,6 +221,15 @@ impl SpatialScaler {
     }
     pub fn effective(&self) -> Option<Effective> {
         self.effective
+    }
+    /// Actual selected GPU identity; CPU/failures must not report the
+    /// requested GPU as active.
+    pub fn device_key(&self) -> Option<gpu::DeviceKey> {
+        match &self.backend {
+            Backend::Gpu(g) => g.device_key(),
+            Backend::Fsr1(g) => g.device_key(),
+            Backend::Cpu(_) | Backend::Unavailable => None,
+        }
     }
     pub fn fallback_reason(&self) -> Option<&str> {
         self.reason.as_deref()
@@ -307,6 +316,18 @@ mod tests {
             SpatialScaler::new(request(r.mode, Fallback::Reject)),
             Err(Error::NoDevice)
         ));
+    }
+    #[test]
+    fn invalid_pin_fallback_is_explicit_and_never_opens_vulkan() {
+        let mode = Mode::Bilinear { layout: Layout::Fit, gain: 0 };
+        let invalid = gpu::DeviceKey { device_uuid:[0;16], driver_uuid:[1;16] };
+        let reject = Request { device:Some(invalid), ..request(mode,Fallback::Reject) };
+        assert!(matches!(SpatialScaler::new(reject),Err(Error::Gpu(gpu::Error::DevicePin(gpu::PinError::Invalid)))));
+        let fallback = Request { fallback:Fallback::CpuEquivalent, ..reject };
+        let s = SpatialScaler::new(fallback).unwrap();
+        assert_eq!(s.effective(),Some(Effective::CpuBilinear));
+        assert_eq!(s.device_key(),None);
+        assert!(s.fallback_reason().is_some());
     }
     #[test]
     fn fsr1_fallback_is_distinct_and_invalid_requests_rejected() {

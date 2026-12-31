@@ -20,6 +20,12 @@ Compile a desktop test executable with both experimental features: `cargo test -
 
 The optional capture microbenchmark uses the same isolated software session. Build the combined test executable and run [`tests/run-capture-microbench.sh`](../../frost-ui/desktop/tests/run-capture-microbench.sh) with its absolute path. It executes 8 warmups and 32 verified changing frames per ABBA block, 64 samples per route. See [Benchmarks](benchmark.md) for timings. It does not map an output overlay or initialize frame generation.
 
+### Device selection and optional interpolation worker
+
+The GUI preference is global and persisted using the Vulkan device+driver UUID. Physical discovery runs separately; it is not proof of logical-device opening or sustained work. A pin that is absent or ambiguous does not permit falling back to another GPU. The actual joined generation device is reported separately from the preference.
+
+The experimental X2 worker requires the compile feature `async-x2-experimental`, `FROST_ASYNC_X2=1`, X2 with Maximize Copies and an explicit stable pin; the pilot is bounded to one intermediate and at most 1280×720 processing. The existing advanced optical path also accepts the explicit GUI pin; the expert environment variable `FROST_OPTICAL_KEY` is used only when no explicit pin is passed by the caller. The pilot measures and caps latency including lookahead, and comparison is against a matched delayed-original baseline. No physical GPU throughput claim follows from CPU tests. The standalone GPU spatial scaler supports stable keys but the live GUI uses CPU scaling until that route is integrated and validated.
+
 ### Pending GPU and display checks
 
 After code review, manually launch the application in an isolated session. Try Demo, cancel the countdown and test focus loss, recovery and stop on a disposable X11 window. Record device, driver, active backend, resolution, duration and separate captured, generated and presented frame counts. Separate hardware from software results. Keep unreviewed third-party code off private runners.

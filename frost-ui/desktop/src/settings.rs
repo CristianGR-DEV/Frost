@@ -4,7 +4,7 @@
 //! Format: tab-separated fields. Free text is hex UTF-8. Filter and
 //! source indices are stable v1 IDs; migrate before reordering their lists.
 use crate::{cadence_ui::Rate, hotkey::Key};
-use crate::{hud, profile_match::Rule, App, Profile, Resolution, FG, MODE, SCALE, SOURCE};
+use crate::{gpu_choice::Choice as GpuChoice, hud, profile_match::Rule, App, Profile, Resolution, FG, MODE, SCALE, SOURCE};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -15,6 +15,7 @@ use std::{
 pub const LIMIT: usize = 64;
 const MAX_BYTES: u64 = 1024 * 1024;
 const VERSION: &str = "frost-profiles-v6";
+const GPU_VERSION: &str = "frost-gpu-v1";
 const V5: &str = "frost-profiles-v5";
 const V4: &str = "frost-profiles-v4";
 const V3: &str = "frost-profiles-v3";
@@ -248,6 +249,19 @@ fn parse(text: &str) -> Option<(Vec<Profile>, usize, Key)> {
     Some((profiles, selected, key))
 }
 
+// This global preference is separate from application profiles since the
+// same GPU is used for all Frost work. Old profiles need no migration.
+fn serialize_gpu(choice: GpuChoice) -> String {
+    format!("{GPU_VERSION}\t{}\n", choice.encode())
+}
+fn parse_gpu(text: &str) -> Option<GpuChoice> {
+    let (version, value) = text.strip_suffix('\n')?.split_once('\t')?;
+    if version != GPU_VERSION {
+        return None;
+    }
+    GpuChoice::decode(value)
+}
+
 fn read(path: &Path) -> io::Result<String> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
@@ -295,8 +309,24 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
 pub struct Store {
     file: Option<PathBuf>,
     warning: Option<&'static str>,
+    gpu_file: Option<PathBuf>,
+    gpu_warning: Option<&'static str>,
 }
 impl Store {
+    pub fn gpu_status(&self) -> &'static str {
+        self.gpu_warning.unwrap_or(if self.gpu_file.is_some() {
+            "Preferencia global guardada localmente."
+        } else {
+            "Preferencia GPU solo durante esta sesión."
+        })
+    }
+    pub fn save_gpu(&mut self, choice: GpuChoice) {
+        if let Some(path) = &self.gpu_file {
+            self.gpu_warning = write(path, &serialize_gpu(choice))
+                .err()
+                .map(|_| "No se pudo guardar la preferencia GPU. Cambios en memoria.");
+        }
+    }
     pub fn status(&self) -> &'static str {
         self.warning.unwrap_or(if self.file.is_some() {
             "Guardado local automático."
@@ -313,8 +343,30 @@ impl Store {
     }
 }
 impl App {
+    fn load_gpu_settings(&mut self, path: PathBuf) {
+        match read(&path) {
+            Ok(text) => {
+                self.gpu.choice = parse_gpu(&text);
+                if self.gpu.choice.is_none() {
+                    self.store.gpu_warning = Some(
+                        "gpu.conf no válido. Se conserva hasta elegir una GPU explícitamente.",
+                    );
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                self.gpu.choice = None;
+                self.store.gpu_warning =
+                    Some("No se pudo leer gpu.conf. Elige la GPU para esta sesión.");
+                return;
+            }
+        }
+        self.store.gpu_file = Some(path);
+    }
+
     pub fn load_settings(&mut self, path: Option<PathBuf>) {
         let Some(file) = path else { return };
+        self.load_gpu_settings(file.with_file_name("gpu.conf"));
         match read(&file) {
             Ok(text) => {
                 if let Some((profiles, index, key)) = parse(&text) {
@@ -343,6 +395,51 @@ mod tests {
     use crate::profile_match::Rule;
     use crate::Message::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn gpu_preference_is_separate_and_strict() {
+        use frost_vulkan_demo::adapters::DeviceKey;
+        let pin = GpuChoice::Pinned(DeviceKey {
+            device_uuid: [1; 16],
+            driver_uuid: [2; 16],
+        });
+        for choice in [GpuChoice::Automatic, pin] {
+            assert_eq!(parse_gpu(&serialize_gpu(choice)), Some(choice));
+        }
+        for invalid in [
+            "",
+            "frost-gpu-v2\tauto\n",
+            "frost-gpu-v1\tauto",
+            "frost-gpu-v1\tauto\nextra\n",
+            "frost-gpu-v1\t00:00\n",
+        ] {
+            assert_eq!(parse_gpu(invalid), None);
+        }
+        let root = std::env::temp_dir().join(format!(
+            "frost-gpu-settings-{}", std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("profiles.conf");
+        let gpu_file = root.join("gpu.conf");
+        let open = || {
+            let mut a = App::new();
+            a.load_settings(Some(file.clone()));
+            a
+        };
+        let a = open();
+        assert_eq!(a.gpu.choice, Some(GpuChoice::Automatic));
+        assert!(!gpu_file.exists());
+        fs::write(&gpu_file, serialize_gpu(pin)).unwrap();
+        assert_eq!(open().gpu.choice, Some(pin));
+        fs::write(&gpu_file, "invalid").unwrap();
+        let mut a = open();
+        assert_eq!(a.gpu.choice, None);
+        a.update(Add);
+        assert_eq!(read(&gpu_file).unwrap(), "invalid");
+        a.update(GpuSelected(GpuChoice::Automatic));
+        assert_eq!(read(&gpu_file).unwrap(), serialize_gpu(GpuChoice::Automatic));
+        assert_eq!(fs::metadata(&gpu_file).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn paths() {
         assert_eq!(

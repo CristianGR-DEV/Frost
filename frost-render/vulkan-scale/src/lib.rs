@@ -2,6 +2,8 @@
 use ash::{vk, Device, Entry, Instance};
 use std::io::Cursor;
 mod capabilities;
+mod identity;
+pub use identity::{ComputeLimits, DeviceKey, PinError};
 pub mod fsr1_plan;
 mod nis;
 pub use capabilities::{enumerate_devices, DeviceInfo, DeviceKind, MemoryEstimate};
@@ -19,6 +21,7 @@ pub struct Fsr1Scaler {
     precision: fsr1_plan::Precision,
 }
 impl Fsr1Scaler {
+    /// Legacy numerical fixture constructor; normal builds never open by index.
     /// RCAS attenuation in stops: 0 is maximum, 1 is half; upscaling only.
     pub fn new(
         input: (u32, u32),
@@ -35,6 +38,26 @@ impl Fsr1Scaler {
         )
     }
 
+    /// Exact, explicit device+driver pin. No implicit GPU substitution.
+    pub fn new_on(
+        input: (u32,u32),
+        output: (u32,u32),
+        stops: u8,
+        key: DeviceKey,
+    ) -> Result<Self,Error> {
+        Self::new_on_with_precision(input,output,stops,fsr1_plan::Precision::Fp32,key)
+    }
+
+    pub fn new_on_with_precision(
+        input: (u32,u32),
+        output: (u32,u32),
+        stops: u8,
+        precision: fsr1_plan::Precision,
+        key: DeviceKey,
+    ) -> Result<Self,Error> {
+        Self::new_selected(input,output,stops,precision,gpu::Selection::Pinned(key))
+    }
+
     /// Explicitly opt into an 8 B/pixel packed intermediate for lower VRAM
     /// usage. Both shader passes still execute the official FP32 algorithm.
     pub fn new_with_precision(
@@ -44,6 +67,16 @@ impl Fsr1Scaler {
         precision: fsr1_plan::Precision,
         device_index: usize,
     ) -> Result<Self, Error> {
+        Self::new_selected(input,output,stops,precision,gpu::Selection::FixtureIndex(device_index))
+    }
+
+    fn new_selected(
+        input: (u32,u32),
+        output: (u32,u32),
+        stops: u8,
+        precision: fsr1_plan::Precision,
+        selection: gpu::Selection,
+    ) -> Result<Self,Error> {
         let plan = fsr1_plan::Resources::plan_with_precision(input, output, stops, precision)?;
         // Pending hardware quality validation. Never select this candidate
         // implicitly, even on a device with insufficient FP32 memory.
@@ -59,7 +92,7 @@ impl Fsr1Scaler {
         config.0[9] = u32::from(stops);
         Ok(Self {
             config,
-            inner: Scaler::new_inner(config, device_index, plan.intermediate_bytes)?,
+            inner: Scaler::new_inner(config, selection, plan.intermediate_bytes)?,
             plan,
             precision,
         })
@@ -94,6 +127,10 @@ impl Fsr1Scaler {
         &self.plan
     }
 
+    pub fn device_key(&self) -> Option<DeviceKey> {
+        self.inner.device_key()
+    }
+
     pub fn render(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         self.inner.render(input, output)
     }
@@ -119,6 +156,7 @@ pub enum Error {
     WorkBudget,
     Unsupported,
     Unavailable,
+    DevicePin(PinError),
     Shader,
     Poisoned,
     Vulkan(vk::Result),

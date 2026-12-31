@@ -26,7 +26,7 @@ struct Reply<R> {
 /// PairGate first to signal in-flight cooperative cancellation.
 pub struct Owner<C, R> {
     inbox: Option<SyncSender<Work<C>>>,
-    replies: Receiver<Reply<R>>,
+    replies: Option<Receiver<Reply<R>>>,
 }
 
 /// Move this into the thread which owns the GPU/device. A device-open
@@ -62,7 +62,7 @@ pub fn channel<C, R>() -> (Owner<C, R>, Endpoint<C, R>) {
     (
         Owner {
             inbox: Some(to_worker),
-            replies: from_worker,
+            replies: Some(from_worker),
         },
         Endpoint {
             inbox: from_owner,
@@ -114,7 +114,8 @@ impl<C, R> Owner<C, R> {
         now: Duration,
         slot_pending: impl FnOnce(Slot) -> bool,
     ) -> Poll<R> {
-        match self.replies.try_recv() {
+        let Some(replies) = self.replies.as_ref() else { return Poll::Disconnected; };
+        match replies.try_recv() {
             Ok(reply) => {
                 let ready = gate.complete(reply.acknowledgement, now, slot_pending);
                 let current = gate.epoch() == Some(reply.tag.epoch)
@@ -141,6 +142,13 @@ impl<C, R> Owner<C, R> {
     pub fn shutdown(&mut self, gate: &mut PairGate) {
         gate.close();
         self.inbox.take();
+    }
+
+    /// Final discard when this owner will never poll again. Dropping queued
+    /// replies releases CPU payloads, not the unknown GPU reservation.
+    pub fn shutdown_discard(&mut self, gate: &mut PairGate) {
+        self.shutdown(gate);
+        self.replies.take();
     }
 }
 
@@ -538,6 +546,30 @@ mod tests {
         ));
         assert_eq!(gate.reserved_bytes(), 0);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn final_discard_releases_queued_reply_without_claiming_reclamation() {
+        let mut gate = gate();
+        let (mut owner, endpoint) = channel::<(), Arc<()>>();
+        let job = make_job(&mut gate, slot(&plan()), ms(40), ms(65));
+        owner.try_submit(&mut gate, job, Instant::now(), ()).unwrap();
+        let work = endpoint.inbox.try_recv().unwrap();
+        let report = Arc::new(());
+        let weak = Arc::downgrade(&report);
+        let tag = work.job.tag();
+        let reply = Reply {
+            tag,
+            acknowledgement: work.job.acknowledge(ms(55), Some(vec![50; 3])),
+            report: Some(report),
+        };
+        assert!(endpoint.replies.try_send(reply).is_ok());
+        assert!(weak.upgrade().is_some());
+        owner.shutdown_discard(&mut gate);
+        assert!(weak.upgrade().is_none());
+        assert!(gate.in_flight());
+        assert!(gate.reserved_bytes() > 0);
+        assert!(matches!(owner.try_poll(&mut gate, ms(56), |_| true), Poll::Disconnected));
     }
 
     #[test]

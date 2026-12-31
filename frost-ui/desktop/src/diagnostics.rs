@@ -99,6 +99,17 @@ pub(crate) struct Diagnostics {
 }
 impl Diagnostics {
     pub(crate) fn new(mode: &'static str, epoch: u64, stats: &Stats) -> Self {
+        Self::new_with_display_busy(mode, epoch, stats, true)
+    }
+
+    #[cfg(feature = "async-x2-experimental")]
+    pub(crate) fn new_pinned(mode: &'static str, epoch: u64, stats: &Stats) -> Self {
+        // The worker is authoritative, even if its counter is unavailable.
+        // Never manufacture utilization from a different display adapter.
+        Self::new_with_display_busy(mode, epoch, stats, false)
+    }
+
+    fn new_with_display_busy(mode: &'static str, epoch: u64, stats: &Stats, allow_display_busy: bool) -> Self {
         let enabled = std::env::var("FROST_DIAGNOSTICS").as_deref() == Ok("1");
         let this = Self {
             enabled,
@@ -109,7 +120,7 @@ impl Diagnostics {
             stages: [StageTiming::default(); STAGES],
             cached: None,
             busy: None,
-            busy_path: if enabled {
+            busy_path: if enabled && allow_display_busy {
                 frost_telemetry::Reader("/".into())
                     .amd_display()
                     .map(|bdf| {
@@ -299,6 +310,21 @@ impl Diagnostics {
             fmt(upload),
             fmt(present)
         );
+        if let Some(lookahead) = s.pilot_lookahead {
+            let baseline = s.baseline_original_latency_p95.map(|v| v.as_secs_f64() * 1000.);
+            let processed = s.processed_original_latency_p95.map(|v| v.as_secs_f64() * 1000.);
+            eprintln!(
+                "FROST_ASYNC_X2_METRICS {{\"epoch\":{},\"configured_lookahead_ms\":{:.3},\"baseline_original_p95_ms\":{},\"processed_original_p95_ms\":{},\"additional_original_p95_ms\":{},\"absolute_copy_p95_ms\":{},\"baseline_copies_fps\":{},\"processed_copies_fps\":{},\"physical_presented\":null}}",
+                self.epoch,
+                lookahead.as_secs_f64() * 1000.,
+                rate(baseline),
+                rate(processed),
+                rate(baseline.zip(processed).map(|(a,b)| b-a)),
+                rate(latency),
+                rate(s.baseline_fps),
+                rate(s.processed_copy_fps)
+            );
+        }
         self.began = Instant::now();
         self.counters = now;
         self.stages = [StageTiming::default(); STAGES];
@@ -323,6 +349,10 @@ pub(crate) struct Pacer {
     copy_pos: usize,
     copy: Option<Duration>,
     capture: Option<Duration>,
+    #[cfg(feature = "async-x2-experimental")]
+    capture_samples: [Duration; 8],
+    #[cfg(feature = "async-x2-experimental")]
+    capture_pos: usize,
 }
 impl Pacer {
     fn ema(old: Option<Duration>, sample: Duration) -> Duration {
@@ -381,6 +411,19 @@ impl Pacer {
     }
     pub(crate) fn sampled(&mut self, duration: Duration) {
         self.capture = Some(Self::ema(self.capture, duration));
+        #[cfg(feature = "async-x2-experimental")]
+        {
+            self.capture_samples[self.capture_pos % 8] = duration;
+            self.capture_pos = self.capture_pos.wrapping_add(1);
+        }
+    }
+    #[cfg(feature = "async-x2-experimental")]
+    pub(crate) fn copy_worst(&self) -> Option<Duration> {
+        self.copy_samples.iter().copied().max().filter(|d| !d.is_zero())
+    }
+    #[cfg(feature = "async-x2-experimental")]
+    pub(crate) fn capture_worst(&self) -> Option<Duration> {
+        self.capture_samples.iter().copied().max().filter(|d| !d.is_zero())
     }
     pub(crate) fn period(&self) -> Duration {
         self.period.unwrap_or(Duration::ZERO)
