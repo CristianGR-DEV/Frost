@@ -1,6 +1,6 @@
 # Verificación y distribución
 
-[Inicio](../../README.es.md) · [English](../en/verification.md) · [Compatibilidad y mediciones](benchmark.md)
+[Inicio](../../README.es.md) · [English](../en/verification.md) · [Compatibilidad y mediciones](benchmark.md) · [Hoja de ruta](roadmap.md)
 
 ## CI en Linux
 

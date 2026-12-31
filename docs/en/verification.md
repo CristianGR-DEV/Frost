@@ -1,6 +1,6 @@
 # Verification and distribution
 
-[Home](../../README.md) · [Español](../es/verification.md) · [Compatibility and measurements](benchmark.md)
+[Home](../../README.md) · [Español](../es/verification.md) · [Compatibility and measurements](benchmark.md) · [Roadmap](roadmap.md)
 
 ## Linux CI
 
