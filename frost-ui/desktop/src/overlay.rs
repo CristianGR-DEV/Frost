@@ -70,6 +70,12 @@ mod pair_transport;
 #[cfg(feature = "async-x2-experimental")]
 mod async_x2;
 
+#[cfg(feature = "gpu-scaling-experimental")]
+pub(crate) fn spatial_gate() -> &'static crate::gpu_spatial_worker::Gate {
+    static GATE: std::sync::OnceLock<crate::gpu_spatial_worker::Gate> = std::sync::OnceLock::new();
+    GATE.get_or_init(Default::default)
+}
+
 // Only explicit FG admission/memory errors may switch to originals after
 // startup. Capture, target identity, and other runtime errors remain fatal.
 #[derive(Debug)]
@@ -1259,8 +1265,19 @@ impl<'a> Surface<'a> {
         frame: Instant,
         rgb: &[u8],
         panel: Option<&hud::Panel>,
-        mut diag: Option<&mut Diagnostics>,
+        diag: Option<&mut Diagnostics>,
     ) -> Result<bool> {
+        self.show_pixels(frame, rgb, panel, diag, None)
+    }
+    fn show_pixels(
+        &mut self,
+        frame: Instant,
+        rgb: &[u8],
+        panel: Option<&hud::Panel>,
+        mut diag: Option<&mut Diagnostics>,
+        spatial_deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let within_deadline = || spatial_deadline.is_none_or(|d| Instant::now() < d);
         let c = &self.target.d.c;
         let size = self.rect.size;
         if self.watch_tripped()
@@ -1272,7 +1289,17 @@ impl<'a> Surface<'a> {
         }
         let scale_started = diag.as_ref().and_then(|d| d.begin());
         self.hud_cache.commit(false);
-        self.scaler.write(rgb, &mut self.upload)?;
+        if !within_deadline() { return Ok(false); }
+        if spatial_deadline.is_some() {
+            if rgb.len() != size.pixels() * 3 || self.upload.len() != size.pixels() * 4 {
+                return Err("Tamaño RGB de escalado incorrecto".into());
+            }
+            for (&[r, g, b], pixel) in rgb.as_chunks::<3>().0.iter().zip(self.upload.as_chunks_mut::<4>().0) {
+                *pixel = [b, g, r, 0];
+            }
+        } else {
+            self.scaler.write(rgb, &mut self.upload)?;
+        }
         let next = panel.and_then(|p| p.paint_bounds(size));
         let saving = next.and_then(|_| diag.as_ref().and_then(|d| d.begin()));
         let saved = self.hud_cache.save_video(size, &self.upload, next);
@@ -1286,6 +1313,7 @@ impl<'a> Surface<'a> {
             m.save_on_video_ns = m.save_on_video_ns.saturating_add(
                 u64::try_from(overhead.as_nanos()).unwrap_or(u64::MAX));
         }
+        if !within_deadline() { return Ok(false); }
         let upload_started = diag.as_ref().and_then(|d| d.begin());
         if saved {
             if !self.checked_frame()? {
@@ -1305,7 +1333,7 @@ impl<'a> Surface<'a> {
             return Ok(false);
         }
         let watch = self.watch.as_ref().unwrap();
-        if !watch.allows(frame, Instant::now()) {
+        if !within_deadline() || !watch.allows(frame, Instant::now()) {
             return Ok(false);
         }
         let present_started = diag.as_ref().and_then(|d| d.begin());
@@ -1315,14 +1343,20 @@ impl<'a> Surface<'a> {
                 &ChangeWindowAttributesAux::new().background_pixmap(self.buffer),
             )?
             .check()?;
+            if !within_deadline() { return Ok(false); }
+            // Exactly once on the unmapped spatial path, whose owner just
+            // freshly re-read and matched the source sequence. Initialization
+            // may have taken >200ms. Ongoing duplicate reads never touch the
+            // pulse; a frozen/static stream still reveals the source at 200ms.
+            if spatial_deadline.is_some() { watch.touch(); }
             watch.arm(frame);
-            if !watch.allows(frame, Instant::now()) {
+            if !within_deadline() || !watch.allows(frame, Instant::now()) {
                 return Ok(false);
             }
             c.map_window(self.window)?.check()?;
             self.mapped = true;
         }
-        if !watch.allows(frame, Instant::now()) {
+        if !within_deadline() || !watch.allows(frame, Instant::now()) {
             return Ok(false);
         }
         c.copy_area(
@@ -1337,7 +1371,7 @@ impl<'a> Surface<'a> {
             size.height,
         )?
         .check()?;
-        if !watch.allows(frame, Instant::now()) {
+        if !within_deadline() || !watch.allows(frame, Instant::now()) {
             return Ok(false);
         }
         watch.displayed(frame);
@@ -1365,7 +1399,7 @@ impl<'a> Surface<'a> {
                 .zip(self.upload.chunks_exact(4))
                 .all(|(a, b)| a[..3] == b[..3]));
         }
-        if self.watch_tripped() { return Ok(false); }
+        if !within_deadline() || self.watch_tripped() { return Ok(false); }
         self.hud_cache.commit(saved);
         self.health = CaptureHealth::Live;
         Ok(true)
@@ -1431,6 +1465,12 @@ impl Target {
     pub fn run_on(mut self, stop: &Arc<AtomicBool>, stats: &Arc<Mutex<Stats>>,
         hud: &hud::Overlay, plan: Plan, fg: bool, pin: Option<DeviceKey>) -> std::result::Result<(), String> {
         self.pin = pin;
+        #[cfg(feature = "gpu-scaling-experimental")]
+        if fg && spatial_gate().busy() {
+            return self.play(stop, stats, hud, plan, false, None, None,
+                Some("Trabajador de escalado GPU aún retirándose"))
+                .map_err(|e| e.to_string());
+        }
         #[cfg(feature = "large-output-experimental")]
         if fg && !self
             .wait_for_optical_target(stop, stats, plan)
@@ -1472,6 +1512,12 @@ impl Target {
         self.pin = pin;
         if options.mode == GenerationMode::Off {
             return self.run_on(stop, stats, hud, plan, false, pin);
+        }
+        #[cfg(feature = "gpu-scaling-experimental")]
+        if spatial_gate().busy() {
+            return self.play(stop, stats, hud, plan, false, None, None,
+                Some("Trabajador de escalado GPU aún retirándose"))
+                .map_err(|e| e.to_string());
         }
         #[cfg(feature = "large-output-experimental")]
         if !self
@@ -2090,6 +2136,22 @@ impl Target {
         Ok(())
     }
 
+    #[cfg(feature = "gpu-scaling-experimental")]
+    fn start_spatial(&self, rect: Rect, resolved: Plan, pin: DeviceKey)
+        -> Result<crate::gpu_spatial_worker::Worker<DeviceKey>>
+    {
+        let input = memory::rgb_bytes(resolved.input.width.into(), resolved.input.height.into())?;
+        let output = memory::rgb_bytes(resolved.output.width.into(), resolved.output.height.into())?;
+        let staging = input.checked_add(output).ok_or("Memoria de escalado desbordada")?;
+        // Worker RGB buffers and two GPU mapped RGB buffers. This is a
+        // conservative payload admission, not a driver/VRAM usage measurement.
+        let reserve = staging.checked_mul(2).ok_or("Memoria de escalado desbordada")?;
+        let allowance = Self::memory_allowance()?.checked_sub(reserve)
+            .ok_or("Presupuesto de escalado GPU insuficiente")?;
+        resolved.validate_transport(self.monitor_extent(rect)?, false, allowance)?;
+        Ok(crate::gpu_spatial_worker_backend::start(spatial_gate(), resolved, pin, usize::try_from(staging)?)?)
+    }
+
     fn play(
         &self,
         stop: &Arc<AtomicBool>,
@@ -2114,6 +2176,8 @@ impl Target {
         let mut start = None;
         let mut require_motion = false;
         let mut surface_epoch = 0u64;
+        #[cfg(feature = "gpu-scaling-experimental")]
+        let mut spatial_disabled = false;
         while !stop.load(Relaxed) && self.events()? {
             let Some(rect) = self.rect(None)? else {
                 {
@@ -2157,9 +2221,27 @@ impl Target {
             };
             surface_epoch = surface_epoch.saturating_add(1);
             let internal = view.scaler.plan.input;
+            #[cfg(feature = "gpu-scaling-experimental")]
+            let mut spatial_worker = if !fg && fallback.is_none() && !spatial_disabled
+                && resolved.input != resolved.output && self.pin.is_some()
+            {
+                match self.start_spatial(rect, resolved, self.pin.unwrap()) {
+                    Ok(worker) => Some(worker),
+                    Err(reason) => {
+                        eprintln!("FROST_SPATIAL unavailable: {reason}");
+                        stats.scaling_fallback = Some("Escalado GPU no disponible; CPU equivalente");
+                        spatial_disabled = true;
+                        None
+                    }
+                }
+            } else { None };
             let mut previous: Option<(Instant, Vec<u8>)> = None;
             let mut scratch = Vec::new();
             let epoch = Instant::now();
+            #[cfg(feature = "gpu-scaling-experimental")]
+            let mut spatial_ready = false;
+            #[cfg(feature = "gpu-scaling-experimental")]
+            let mut spatial_copy_max: Option<Duration> = None;
             let mut tracker = Tracker::default();
             let mut pacer = Pacer::default();
             let mut last_panel: Option<Arc<hud::Panel>> = None;
@@ -2173,17 +2255,17 @@ impl Target {
                 stats.baseline_fps = None;
                 stats.processed_copy_fps = None;
             }
-            let mut diag = Diagnostics::new(
-                if !fg {
-                    "off"
-                } else if maximize {
-                    "x2_maximize"
-                } else {
-                    "x2"
-                },
-                surface_epoch,
-                &stats,
-            );
+            let diagnostic_mode = if !fg { "off" } else if maximize { "x2_maximize" } else { "x2" };
+            #[cfg(feature = "gpu-scaling-experimental")]
+            let mut diag = if self.pin.is_some() {
+                // Requested GPU remains explicit even when the effective
+                // spatial backend falls back to CPU; never read another GPU.
+                Diagnostics::new_pinned(diagnostic_mode, surface_epoch, &stats)
+            } else {
+                Diagnostics::new(diagnostic_mode, surface_epoch, &stats)
+            };
+            #[cfg(not(feature = "gpu-scaling-experimental"))]
+            let mut diag = Diagnostics::new(diagnostic_mode, surface_epoch, &stats);
             while !stop.load(Relaxed)
                 && self.events()?
                 && !self.invalidated.get()
@@ -2235,6 +2317,122 @@ impl Target {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
+                #[cfg(feature = "gpu-scaling-experimental")]
+                if let Some(worker) = &mut spatial_worker {
+                    use crate::gpu_spatial_worker::{copy_tail, can_copy, Effective, Poll};
+                    match worker.poll(surface_epoch, Instant::now()) {
+                        Poll::Idle => spatial_ready = true,
+                        Poll::Initializing if !spatial_ready && epoch.elapsed() >= Duration::from_secs(2) => {
+                            view.hide_for_fallback()?;
+                            spatial_disabled = true;
+                            stats.scaling_device = None;
+                            stats.scaling_fallback = Some("Inicio de escalado GPU tardío; CPU equivalente");
+                            break;
+                        }
+                        Poll::Output(out) => {
+                            let source_at = out.stamp.captured.saturating_duration_since(epoch);
+                            let panel = hud.lock().unwrap().clone();
+                            let copied = Instant::now();
+                            let tail = copy_tail(view.upload.len(), spatial_copy_max);
+                            if !can_copy(out.stamp, surface_epoch, stats.captured, copied, tail)
+                                || stop.load(Relaxed)
+                                || !view.show_pixels(out.stamp.verified, &out.pixels,
+                                    panel.as_deref(), Some(&mut diag), Some(out.stamp.deadline))?
+                            {
+                                // Reject a superseded source or deadline miss even if
+                                // an upload/map had already started. Do not count it.
+                                view.hide_for_fallback()?;
+                                spatial_disabled = true;
+                                stats.scaling_device = None;
+                                stats.scaling_fallback = Some("Escalado GPU fuera de plazo; CPU equivalente");
+                                stats.dropped_originals += 1;
+                                stats.dropped = stats.dropped_originals + stats.dropped_generations;
+                                tracker.dropped(epoch.elapsed(), DropStage::Renderer, 1);
+                                break;
+                            }
+                            let cost = copied.elapsed();
+                            spatial_copy_max = Some(spatial_copy_max.map_or(cost, |old| old.max(cost)));
+                            pacer.copied(cost);
+                            stats.scaling_device = match out.effective { Effective::Gpu(key) => Some(key), Effective::Cpu => None };
+                            stats.output = Some(rect.size);
+                            stats.processing = Some(internal);
+                            stats.capture_size = Some(rect.size);
+                            stats.effective_filter = Some(view.scaler.plan.effective_filter());
+                            stats.health = view.health;
+                            stats.presented += 1;
+                            stats.source += 1;
+                            tracker.copy_original(epoch.elapsed(), source_at);
+                            let delay = out.stamp.captured.elapsed().as_secs_f64() * 1000.;
+                            stats.latency_total_ms += delay;
+                            stats.latency_max_ms = stats.latency_max_ms.max(delay);
+                            stats.elapsed = start.get_or_insert(out.stamp.captured).elapsed().as_secs_f64();
+                            tracker.backlog(epoch.elapsed(), 0);
+                            last_panel = panel;
+                            if !worker.recycle(out) { return Err("Búfer de escalado GPU no recuperable".into()); }
+                            stats.rolling = tracker.sample(epoch.elapsed(), false);
+                            stats.diagnostics = diag.sample(&stats, false);
+                            *shared.lock().unwrap() = stats;
+                        }
+                        Poll::ExpiredPending | Poll::Discarded | Poll::Failed(_) => {
+                            // Explicitly reveal original before starting equivalent CPU scaling.
+                            // A detached Vulkan worker cannot hold the X owner or next GPU launch.
+                            view.hide_for_fallback()?;
+                            spatial_disabled = true;
+                            stats.scaling_device = None;
+                            stats.scaling_fallback = Some("Escalado GPU tardío o fallido; CPU equivalente");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                #[cfg(feature = "gpu-scaling-experimental")]
+                if let Some(worker) = &mut spatial_worker {
+                    use crate::gpu_spatial_worker::{Offer, Stamp};
+                    if changed {
+                        if let Some((before, _)) = &previous { pacer.source(at.duration_since(*before)); }
+                    }
+                    // While GPU opens, native source stays visible. Keep latest
+                    // genuine source and re-verify unchanged pixels on each read.
+                    // On ready, the latest static source can be submitted once.
+                    let offer = worker.offer(stats.captured);
+                    let candidate = if changed { Some((at, scratch.as_slice())) }
+                        else { previous.as_ref().map(|(t,p)|(*t,p.as_slice())) };
+                    let accepted = match (offer, candidate) {
+                        (Offer::WaitForInit | Offer::AlreadyHandled, _) => true,
+                        (Offer::Submit, Some((captured, rgb))) => {
+                            let deadline = at + pacer.measured_period().unwrap_or(Duration::from_millis(33)).min(STALE_LIMIT / 2);
+                            worker.submit(Stamp { epoch: surface_epoch, sequence: stats.captured,
+                                captured, verified: at, deadline }, rgb, Instant::now())
+                        }
+                        (Offer::Submit, None) => true,
+                        (Offer::Retire, _) => false,
+                    };
+                    if !accepted {
+                        // New original while GPU is busy: never leave a stale layer
+                        // obscuring it. Retire this worker (late replies discarded)
+                        // and switch to explicitly identified CPU-equivalent scaling.
+                        view.hide_for_fallback()?;
+                        spatial_disabled = true;
+                        stats.scaling_device = None;
+                        stats.scaling_fallback = Some("Escalado GPU no sigue los originales; CPU equivalente");
+                        stats.skip_busy += 1;
+                        if worker.pending() {
+                            stats.dropped_originals += 1;
+                            stats.dropped = stats.dropped_originals + stats.dropped_generations;
+                            tracker.dropped(epoch.elapsed(), DropStage::Renderer, 1);
+                        }
+                        break;
+                    }
+                    if changed {
+                        if let Some((_, old)) = previous.replace((at, std::mem::take(&mut scratch))) { scratch = old; }
+                    }
+                    // Only checked output replies increment source/presented.
+                    stats.rolling = tracker.sample(epoch.elapsed(), false);
+                    stats.diagnostics = diag.sample(&stats, false);
+                    *shared.lock().unwrap() = stats;
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let panel = hud.lock().unwrap().clone();
                 if !changed {
                     if let Some((before, _)) = &previous {
@@ -2268,7 +2466,10 @@ impl Target {
                             stats.diagnostics = diag.sample(&stats, false);
                             *shared.lock().unwrap() = stats;
                         }
-                        let wait = pacer.poll_delay(before.elapsed(), true);
+                        #[allow(unused_mut)]
+                        let mut wait = pacer.poll_delay(before.elapsed(), true);
+                        #[cfg(feature = "gpu-scaling-experimental")]
+                        if spatial_worker.is_some() { wait = wait.min(Duration::from_millis(1)); }
                         if !wait.is_zero() {
                             thread::sleep(wait);
                         }
@@ -2451,6 +2652,18 @@ impl Target {
             // Destroy the old overlay before publishing stats or waiting on a
             // contended lock. Its watchdog must never report into a new epoch.
             drop(view);
+            #[cfg(feature = "gpu-scaling-experimental")]
+            {
+                if spatial_worker.is_some() {
+                    stats.scaling_device = None;
+                    stats.output = None;
+                    stats.processing = None;
+                    stats.capture_size = None;
+                    stats.effective_filter = None;
+                    stats.health = CaptureHealth::Reacquiring;
+                }
+                drop(spatial_worker);
+            }
             if require_motion {
                 stats.output = None;
                 stats.processing = None;

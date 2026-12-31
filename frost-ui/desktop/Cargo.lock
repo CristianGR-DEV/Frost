@@ -533,6 +533,7 @@ dependencies = [
  "frost-ui",
  "frost-vulkan-demo",
  "frost-vulkan-interop",
+ "frost-vulkan-scale",
  "iced",
  "iced_graphics",
  "rustix 1.1.7",
@@ -567,6 +568,13 @@ dependencies = [
 [[package]]
 name = "frost-vulkan-interop"
 version = "0.1.0"
+
+[[package]]
+name = "frost-vulkan-scale"
+version = "0.1.0"
+dependencies = [
+ "ash",
+]
 
 [[package]]
 name = "futures"

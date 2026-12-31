@@ -12,10 +12,13 @@ large-output-experimental = ["dep:frost-vulkan-interop", "x11rb/randr"]
 async-x2-experimental = ["large-output-experimental"]
 shm-capture-experimental = ["dep:rustix", "x11rb/shm"]
 
+gpu-scaling-experimental = ["large-output-experimental", "dep:frost-vulkan-scale"]
+
 [dependencies]
 ab_glyph = "0.2"
 iced_graphics = { version = "=0.14.0", default-features = false, features = ["fira-sans"] }
 frost-vulkan-interop = { path = "../../frost-render/vulkan-interop", optional = true }
+frost-vulkan-scale = { path = "../../frost-render/vulkan-scale", optional = true }
 frost-vulkan-demo = { path = "../../frost-render/vulkan-demo" }
 frost-render = { path = "../../frost-render" }
 x11rb = { version = "0.13", features = ["composite", "shape"] }

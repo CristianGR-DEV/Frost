@@ -19,6 +19,7 @@ pub struct System {
     ticks: Option<CpuStat>,
     cpu: Option<f64>,
     ram: Option<u64>,
+    // Contextual unique AMD DRM controller metrics; not the Frost pin.
     gpu: Option<u8>,
     vram: Option<u64>,
     edge: Option<i64>,
@@ -268,12 +269,12 @@ const LABELS: [&str; COUNT] = [
     "Copias/s X11",
     "Omitidos ses.",
     "Descartes 1s",
-    "GPU p50",
+    hud_layout::FG_GPU_TIME,
     "CPU",
-    "GPU",
+    hud_layout::AMD_DRM_GPU,
     "RAM",
-    "VRAM",
-    "GPU edge",
+    hud_layout::AMD_DRM_VRAM,
+    hud_layout::AMD_DRM_TEMP,
     "Copia p50",
 ];
 pub struct Panel {

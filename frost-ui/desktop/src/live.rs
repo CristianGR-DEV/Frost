@@ -35,6 +35,10 @@ pub struct Stats {
     /// Exact Vulkan adapter verified on the opened FG device. None when
     /// opening failed or no device is used; not a claim of generated FPS.
     pub fg_device: Option<DeviceKey>,
+    /// A selected spatial device is active only after a checked GPU copy.
+    pub scaling_device: Option<DeviceKey>,
+    /// Explicit CPU-equivalent fallback for the spatial pilot.
+    pub scaling_fallback: Option<&'static str>,
     pub output: Option<Resolution>,
     /// Actual pixels entering the generator, not the output dimensions.
     pub processing: Option<Resolution>,
@@ -321,7 +325,22 @@ impl Live {
                     },
                 )
             };
-            let result = if interpolate {
+            // The attached spatial worker may have retired asynchronously
+            // and still own the GPU. Demo must obey the same process gate.
+            let spatial_busy = {
+                #[cfg(feature = "gpu-scaling-experimental")]
+                { crate::overlay::spatial_gate().busy() }
+                #[cfg(not(feature = "gpu-scaling-experimental"))]
+                { false }
+            };
+            let result = if interpolate && spatial_busy {
+                if verify {
+                    Err("Trabajador de escalado GPU aún retirándose; verificación no disponible".into())
+                } else {
+                    data.lock().unwrap().generation_fallback = Some("Trabajador de escalado GPU aún retirándose");
+                    render(None)
+                }
+            } else if interpolate {
                 // Only recover before playback starts. Do not retry the
                 // callback or mask a failed X2 verification as a success.
                 let mut pending = Some(render);

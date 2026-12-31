@@ -4,6 +4,16 @@
 //! https://github.com/flightlessmango/MangoHud (no code or assets used).
 use std::collections::VecDeque;
 
+/// Hardware metrics currently come from the unique AMD controller found
+/// through DRM. They are NOT measurements of the selected Frost GPU.
+pub const AMD_DRM_SCOPE_NOTE: &str =
+    "GPU, VRAM y temperaturas AMD DRM: controladora AMD única detectada por DRM, no necesariamente la GPU elegida ni la que presenta. N/D sin lectura.";
+pub const AMD_DRM_GPU: &str = "GPU AMD DRM";
+pub const AMD_DRM_VRAM: &str = "VRAM AMD DRM";
+pub const AMD_DRM_TEMP: &str = "Edge AMD DRM";
+pub const AMD_DRM_HOTSPOT: &str = "Hotspot AMD DRM";
+pub const FG_GPU_TIME: &str = "FG Vulkan p50";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Preset {
     Off,
@@ -29,7 +39,7 @@ impl Preset {
         match self {
             Self::Off => "Oculto",
             Self::Fps => "Solo FPS",
-            Self::Hardware => "CPU/GPU · horizontal",
+            Self::Hardware => "CPU / AMD DRM · horizontal",
             Self::Temps => "Temperaturas",
             Self::Graphs => "Gráficas",
             Self::Extended => "Detallado",
@@ -123,15 +133,15 @@ impl MetricId {
             Self::TotalCopied => "Total X11/s",
             Self::Physical => "FPS físicos",
             Self::Cpu => "CPU",
-            Self::Gpu => "GPU",
+            Self::Gpu => AMD_DRM_GPU,
             Self::CpuTemp => "CPU °C",
-            Self::GpuTemp => "GPU °C",
-            Self::GpuHotspot => "Punto caliente",
+            Self::GpuTemp => AMD_DRM_TEMP,
+            Self::GpuHotspot => AMD_DRM_HOTSPOT,
             Self::Ram => "RAM",
-            Self::Vram => "VRAM",
+            Self::Vram => AMD_DRM_VRAM,
             Self::CopyP50 => "Copia p50",
             Self::CopyP95 => "Copia p95",
-            Self::GpuP50 => "GPU p50",
+            Self::GpuP50 => FG_GPU_TIME,
             Self::FrameP50 => "Intervalo p50",
             Self::FrameP95 => "Intervalo p95",
             Self::Drops => "Descartes 1s",
@@ -814,6 +824,18 @@ mod tests {
             ["40.0", "40.0", "39.0", "79.0", "N/D"]
         );
         assert_eq!(s.cells.iter().map(|c| c.metric).collect::<Vec<_>>(), CORE);
+    }
+    #[test]
+    fn drm_hardware_labels_do_not_claim_selected_gpu() {
+        for id in [MetricId::Gpu, MetricId::Vram, MetricId::GpuTemp, MetricId::GpuHotspot] {
+            assert!(id.label().contains("AMD DRM"));
+        }
+        assert_eq!(MetricId::GpuP50.label(), "FG Vulkan p50");
+        assert!(AMD_DRM_SCOPE_NOTE.contains("no necesariamente"));
+        let m = Metrics::default();
+        for id in [MetricId::Gpu, MetricId::Vram, MetricId::GpuTemp, MetricId::GpuHotspot] {
+            assert_eq!(m.value(id, FrameState::Live), "N/D");
+        }
     }
     #[test]
     fn distinguish_zero_missing_and_stale() {

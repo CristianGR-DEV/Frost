@@ -2,6 +2,12 @@ mod cadence_ui;
 mod capture_status;
 mod diagnostics_ui;
 mod gpu_choice;
+#[cfg(feature = "gpu-scaling-experimental")]
+mod gpu_spatial;
+#[cfg(any(test, feature = "gpu-scaling-experimental"))]
+mod gpu_spatial_worker;
+#[cfg(feature = "gpu-scaling-experimental")]
+mod gpu_spatial_worker_backend;
 mod hotkey;
 mod profile_match;
 mod render_preferences;
@@ -27,6 +33,20 @@ use parity_ui as ui;
 use std::time::{Duration, Instant};
 
 fn main() -> iced::Result {
+    // Read-only physical-adapter discovery, without creating a window or
+    // a logical compute device. Useful for testing the same GUI inventory.
+    if std::env::args().nth(1).as_deref() == Some("--listar-gpu") {
+        let inventory = discover_gpu_inventory();
+        for entry in inventory.entries() {
+            println!("{} | {} | {}", entry.name,
+                entry.kind.unwrap_or("Tipo no disponible"), entry.capabilities.label());
+        }
+        if let Some(detail) = inventory.detail() {
+            eprintln!("{detail}");
+        }
+        println!("Adaptadores elegibles: {}", inventory.entries().len());
+        return Ok(());
+    }
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         std::env::set_var("TOKIO_WORKER_THREADS", "2");
     }
@@ -90,12 +110,12 @@ const METRICS: [&str; 12] = [
     "Copias X11 totales/s",
     "Pares omitidos · sesión",
     "Descartes conocidos · 1 s",
-    "GPU · lote p50",
+    hud_layout::FG_GPU_TIME,
     "CPU",
-    "GPU",
+    hud_layout::AMD_DRM_GPU,
     "RAM",
-    "VRAM",
-    "GPU · temperatura edge",
+    hud_layout::AMD_DRM_VRAM,
+    hud_layout::AMD_DRM_TEMP,
     "Captura a copia · p50",
 ];
 
@@ -289,15 +309,7 @@ fn gpu_discovery_task() -> iced::Task<Message> {
             let spawn = std::thread::Builder::new()
                 .name("frost-adapter-discovery".into())
                 .spawn(move || {
-                    let inventory = match frost_vulkan_demo::gpu::adapters() {
-                        Ok((adapters, rejected)) => gpu_choice::Inventory::ready(
-                            adapters.into_iter().map(|a| {
-                                gpu_choice::AdapterEntry::new(a.key, a.name, a.driver)
-                            }).collect(),
-                            rejected,
-                        ),
-                        Err(reason) => gpu_choice::Inventory::Failed(reason.to_string()),
-                    };
+                    let inventory = discover_gpu_inventory();
                     let _ = send.send(inventory);
                 });
             match spawn {
@@ -309,6 +321,101 @@ fn gpu_discovery_task() -> iced::Task<Message> {
         },
         Message::GpuInventory,
     )
+}
+
+// The two discovery APIs have different minimum capabilities. Their
+// results may overlap, but the shared identity is the exact byte pair.
+fn discover_gpu_inventory() -> gpu_choice::Inventory {
+    let (optical, mut rejected, optical_ok) = match frost_vulkan_demo::gpu::adapters() {
+        Ok((adapters, rejected)) => (
+            adapters.into_iter().map(|a| {
+                gpu_choice::AdapterEntry::new(a.key, a.name, a.driver)
+            }).collect::<Vec<_>>(),
+            rejected.into_iter().map(|r| format!("FG: {r}")).collect::<Vec<_>>(),
+            true,
+        ),
+        Err(reason) => (Vec::new(), vec![format!("FG: {reason}")], false),
+    };
+    #[cfg(feature = "gpu-scaling-experimental")]
+    {
+        use frost_vulkan_scale as spatial;
+        // A tiny valid request checks basic kernel/heap requirements only,
+        // not actual geometry, admission, memory use or speed.
+        let config = spatial::Config::new(
+            (8, 8), (16, 16), spatial::Filter::Bilinear, spatial::Layout::Stretch, 0,
+        ).expect("fixed spatial discovery fixture");
+        let (scaling, scaling_ok) = match spatial::enumerate_devices() {
+            Ok(devices) => {
+                let mut entries = Vec::new();
+                for a in devices {
+                    let supported = a.supports_pinned_config(config, config.estimate());
+                    if !supported {
+                        rejected.push(format!("Escalado Vulkan: {} · requisitos no satisfechos", a.name));
+                    }
+                    // Even known-key unsupported observations participate in
+                    // identity ambiguity checks, then are filtered.
+                    if let Some(key) = a.key {
+                        let kind = match a.kind {
+                            spatial::DeviceKind::Integrated => Some("Integrada"),
+                            spatial::DeviceKind::Discrete => Some("Dedicada"),
+                            spatial::DeviceKind::Virtual => Some("Virtual"),
+                            _ => None,
+                        };
+                        entries.push(gpu_choice::AdapterEntry::spatial(
+                            frost_vulkan_demo::adapters::DeviceKey {
+                                device_uuid: key.device_uuid,
+                                driver_uuid: key.driver_uuid,
+                            },
+                            a.name,
+                            kind,
+                            supported,
+                        ));
+                    }
+                }
+                (entries, true)
+            }
+            Err(reason) => {
+                rejected.push(format!("Escalado Vulkan: {reason:?}"));
+                (Vec::new(), false)
+            }
+        };
+        if !optical_ok && !scaling_ok {
+            gpu_choice::Inventory::Failed(rejected.join(" · "))
+        } else {
+            gpu_choice::Inventory::union(optical, scaling, rejected)
+        }
+    }
+    #[cfg(not(feature = "gpu-scaling-experimental"))]
+    {
+        if optical_ok {
+            gpu_choice::Inventory::ready(optical, rejected)
+        } else {
+            gpu_choice::Inventory::Failed(rejected.join(" · "))
+        }
+    }
+}
+
+// One shared preference; the first spatial pilot is deliberately scaling-only
+// with an explicit pin and a supported user-selected filter. Automatic,
+// Demo, CPU-only filters and simultaneous FG retain the established path.
+fn gpu_stage(
+    choice: Option<gpu_choice::Choice>,
+    interpolate: bool,
+    attached: bool,
+    plan: Plan,
+) -> Option<gpu_choice::Stage> {
+    use crate::scale::Filter;
+    if interpolate {
+        Some(gpu_choice::Stage::Optical)
+    } else if cfg!(feature = "gpu-scaling-experimental")
+        && attached
+        && choice != Some(gpu_choice::Choice::Automatic)
+        && matches!(plan.effective_filter(), Filter::Nearest | Filter::Integer | Filter::Bilinear)
+    {
+        Some(gpu_choice::Stage::Spatial)
+    } else {
+        None
+    }
 }
 
 // The overlay supplies advisory metadata only for the already-pinned
@@ -815,14 +922,17 @@ impl App {
                 };
                 // Automatic profile matching may later pick a CPU-only profile.
                 // Recheck the actual launch after matching at countdown expiry.
-                if !legacy_gpu_harness && !automatic && launch.interpolate() {
-                    if let Err(reason) = self.gpu.launch_pin() {
-                        self.error = Some(reason.into());
-                        return;
+                let demo = self.verify || p.source == SOURCE[1];
+                let plan = p.plan();
+                if !legacy_gpu_harness && !automatic {
+                    if let Some(stage) = gpu_stage(self.gpu.choice, launch.interpolate(), !demo, plan) {
+                        if let Err(reason) = self.gpu.launch_pin_for(stage) {
+                            self.error = Some(reason.into());
+                            return;
+                        }
                     }
                 }
                 let start = Instant::now();
-                let demo = self.verify || p.source == SOURCE[1];
                 self.auto_pending = automatic && !demo;
                 self.focus = (!demo).then(|| overlay::Deadline::new(start + frost_ui::DELAY));
                 self.stats = Stats::default();
@@ -831,7 +941,7 @@ impl App {
                 self.error = None;
                 self.pending_launch = Some(launch);
                 self.active_launch = None;
-                self.countdown = Some((start, demo, launch.interpolate(), p.plan()));
+                self.countdown = Some((start, demo, launch.interpolate(), plan));
             }
             Message::Start => {}
             Message::Cancel | Message::Stop => {
@@ -915,17 +1025,19 @@ impl App {
                         // Only the diagnostic harness retains its legacy env
                         // pin. The GUI snapshots the precise Vulkan identity;
                         // the worker must revalidate it before opening.
-                        let gpu_pin = if legacy_gpu_harness || !launch.interpolate() {
-                            None
-                        } else {
-                            match self.gpu.launch_pin() {
+                        let stage = (!legacy_gpu_harness)
+                            .then(|| gpu_stage(self.gpu.choice, launch.interpolate(), !demo, plan))
+                            .flatten();
+                        let gpu_pin = match stage {
+                            None => None,
+                            Some(stage) => match self.gpu.launch_pin_for(stage) {
                                 Ok(pin) => pin,
                                 Err(reason) => {
                                     self.error = Some(reason.into());
                                     self.restore_profile();
                                     return;
                                 }
-                            }
+                            },
                         };
                         let result = match launch {
                             Launch::Legacy { interpolate } => {
@@ -1084,6 +1196,18 @@ impl App {
                     None => "Generación · GPU aún no confirmada".into(),
                 },
             },
+            gpu_scaling: match live {
+                None => "Escalado · sin sesión".into(),
+                Some(_) if capture_suspended => "Escalado · en pausa".into(),
+                Some(_) if self.stats.output.is_none() => "Escalado · esperando salida".into(),
+                Some(_) => match (self.stats.effective_filter, self.stats.scaling_device) {
+                    (_, Some(key)) => format!("Escalado Vulkan copiado · {}", self.gpu.device_label(key)),
+                    (Some(crate::scale::Filter::Native), None) => "Escalado · no necesario".into(),
+                    (Some(_), None) => self.stats.scaling_fallback
+                        .map_or_else(|| "Escalado · CPU".into(), |reason| format!("Escalado · CPU ({reason})")),
+                    (None, None) => "Escalado · backend aún no confirmado".into(),
+                },
+            },
             active_mode: if live.is_some() && self.stats.generation_fallback.is_some() {
                 Some("Solo originales (sin FG)".into())
             } else {
@@ -1150,9 +1274,16 @@ impl App {
                 .and(self.stats.effective_filter)
                 .map(|filter| filter.to_string()),
             start_error: p.start_error().or_else(|| {
-                (!self.legacy_gpu_harness() && !self.auto_requested() && p.generation() != Selection::Off)
-                    .then(|| self.gpu.launch_pin().err())
-                    .flatten()
+                if self.legacy_gpu_harness() || self.auto_requested() {
+                    None
+                } else {
+                    gpu_stage(
+                        self.gpu.choice,
+                        p.generation() != Selection::Off,
+                        p.source == SOURCE[0],
+                        p.plan(),
+                    ).and_then(|stage| self.gpu.launch_pin_for(stage).err())
+                }
             }),
             scaling_error: p.scaling_error(),
             hud: p.hud,
@@ -1281,6 +1412,27 @@ mod tests {
             Vec::new(),
         );
         app
+    }
+
+    #[test]
+    fn gpu_stage_requires_explicit_pin_for_spatial_only_pilot() {
+        use crate::scale::{Filter, ProcessingSize};
+        let key = frost_vulkan_demo::adapters::DeviceKey {
+            device_uuid: [1; 16],
+            driver_uuid: [2; 16],
+        };
+        let pin = Some(gpu_choice::Choice::Pinned(key));
+        let auto = Some(gpu_choice::Choice::Automatic);
+        let bilinear = Plan::window_processing(ProcessingSize::Percent(50), Filter::Bilinear);
+        let unsupported = Plan::window_processing(ProcessingSize::Percent(50), Filter::Lanczos3);
+        assert_eq!(gpu_stage(pin, true, true, bilinear), Some(gpu_choice::Stage::Optical));
+        assert_eq!(gpu_stage(auto, false, true, bilinear), None);
+        assert_eq!(gpu_stage(pin, false, false, bilinear), None);
+        assert_eq!(gpu_stage(pin, false, true, unsupported), None);
+        assert_eq!(
+            gpu_stage(pin, false, true, bilinear),
+            cfg!(feature = "gpu-scaling-experimental").then_some(gpu_choice::Stage::Spatial),
+        );
     }
 
     #[test]

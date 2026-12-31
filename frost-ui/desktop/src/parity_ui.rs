@@ -221,6 +221,7 @@ pub struct Snapshot {
     pub gpu: GpuState,
     pub gpu_storage: &'static str,
     pub gpu_active: String,
+    pub gpu_scaling: String,
     pub active_mode: Option<String>,
     /// Visible reason when the attached overlay has not received fresh data,
     /// lost its target, or otherwise cannot safely present its latest image.
@@ -820,7 +821,13 @@ fn gpu_selector(s: &Snapshot) -> View {
     let mut choices = vec![(GpuChoice::Automatic, "Automática".to_owned())];
     choices.extend(
         s.gpu.inventory.entries().iter().map(|adapter| (
-            GpuChoice::Pinned(adapter.key), adapter.label().to_owned()
+            GpuChoice::Pinned(adapter.key),
+            format!(
+                "{} · {}{}",
+                adapter.label(),
+                adapter.capabilities.label(),
+                adapter.kind.map_or_else(String::new, |k| format!(" · {k}")),
+            )
         )),
     );
     let mut rows = column![].spacing(5);
@@ -848,7 +855,13 @@ fn gpu_selector(s: &Snapshot) -> View {
         ].spacing(8).align_y(Alignment::Center),
         rows,
         note(s.gpu_active.clone()),
-        note("Escalado: CPU en esta versión. Elegir la GPU de Frost no cambia la del juego."),
+        note(s.gpu_scaling.clone()),
+        note(if cfg!(feature = "gpu-scaling-experimental") {
+            "Escalado Vulkan experimental: elige GPU, FG Off y Vecino, Entero o Bilineal. Automática y FG + escalado usan CPU para escalar."
+        } else {
+            "Escalado por CPU en esta compilación."
+        }),
+        note("Elegir la GPU de Frost no cambia la del juego. El HUD AMD DRM no mide necesariamente la GPU elegida."),
         note(s.gpu_storage),
     ].spacing(5);
     if let Some(detail) = s.gpu.inventory.detail() {
@@ -1088,6 +1101,7 @@ fn stats(s: &Snapshot) -> View {
     hud = hud.push(note(
         "Sobre la ventana original · fuente capturada y copias X11; FPS físicos N/D.",
     ));
+    hud = hud.push(note(crate::hud_layout::AMD_DRM_SCOPE_NOTE));
     if s.hud {
         hud = hud.push(control(
             s,
@@ -1610,6 +1624,7 @@ mod tests {
             gpu: GpuState::default(),
             gpu_storage: "Preferencia global guardada localmente.",
             gpu_active: "Generación · sin sesión".into(),
+            gpu_scaling: "Escalado · sin sesión".into(),
             active_mode: None,
             capture_detail: None,
             input: Input::Small,
@@ -1634,8 +1649,8 @@ mod tests {
                 "Copias/s · X11",
                 "CPU",
                 "RAM",
-                "GPU",
-                "VRAM",
+                crate::hud_layout::AMD_DRM_GPU,
+                crate::hud_layout::AMD_DRM_VRAM,
             ]
             .into_iter()
             .map(|label| Metric {

@@ -88,4 +88,4 @@ jobs:
         run: |
           bash -n tests/run-virtual-shm.sh
           bash -n tests/run-capture-microbench.sh
-          cargo test --release --frozen --features async-x2-experimental,shm-capture-experimental
+          cargo test --release --frozen --features gpu-scaling-experimental,async-x2-experimental,shm-capture-experimental

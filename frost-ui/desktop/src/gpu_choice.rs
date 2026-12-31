@@ -25,11 +25,45 @@ impl Choice {
     }
 }
 
+/// Advisory per-stage compatibility, checked before real geometry/device
+/// creation. A name or merely having a Vulkan device grants no capability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub optical: bool,
+    pub spatial: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Optical,
+    Spatial,
+}
+impl Capabilities {
+    fn supports(self, stage: Stage) -> bool {
+        match stage {
+            Stage::Optical => self.optical,
+            Stage::Spatial => self.spatial,
+        }
+    }
+    fn any(self) -> bool {
+        self.optical || self.spatial
+    }
+    pub fn label(self) -> &'static str {
+        match (self.optical, self.spatial) {
+            (true, true) => "FG / escalado Vulkan",
+            (true, false) => "FG",
+            (false, true) => "Escalado Vulkan",
+            (false, false) => "No apta",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AdapterEntry {
     pub key: DeviceKey,
     pub name: String,
     pub driver: String,
+    pub kind: Option<&'static str>,
+    pub capabilities: Capabilities,
     label: String,
 }
 fn clean(value: &str, max: usize) -> String {
@@ -55,7 +89,28 @@ impl AdapterEntry {
             label: name.clone(),
             name,
             driver: clean(&driver, 60),
+            kind: None,
+            capabilities: Capabilities {
+                optical: true,
+                spatial: false,
+            },
         }
+    }
+    /// Spatial observations include known-key *unsupported* devices, because
+    /// duplicate physical identities must be rejected before capability filtering.
+    pub fn spatial(
+        key: DeviceKey,
+        name: String,
+        kind: Option<&'static str>,
+        supported: bool,
+    ) -> Self {
+        let mut entry = Self::new(key, name, String::new());
+        entry.kind = kind;
+        entry.capabilities = Capabilities {
+            optical: false,
+            spatial: supported,
+        };
+        entry
     }
     pub fn label(&self) -> &str {
         &self.label
@@ -76,15 +131,53 @@ pub enum Inventory {
     Failed(String),
 }
 impl Inventory {
-    pub fn ready(mut entries: Vec<AdapterEntry>, rejected: Vec<String>) -> Self {
-        // Exclude ALL occurrences of an ambiguous identity, not merely the
-        // repeated one. No index or display name is used for admission.
-        let identities: Vec<_> = entries.iter().map(|a| a.key).collect();
-        let original = entries.len();
-        entries.retain(|a| {
-            valid(a.key) && identities.iter().filter(|&&key| key == a.key).count() == 1
-        });
-        let ambiguous = original - entries.len();
+    pub fn ready(entries: Vec<AdapterEntry>, rejected: Vec<String>) -> Self {
+        Self::union(entries, Vec::new(), rejected)
+    }
+    /// Merge distinct discovery passes by both UUIDs, never by enumeration
+    /// index or label. A single matching observation in each pass is normal;
+    /// duplicates *within either pass* make that key globally ambiguous.
+    pub fn union(
+        optical: Vec<AdapterEntry>,
+        spatial: Vec<AdapterEntry>,
+        rejected: Vec<String>,
+    ) -> Self {
+        let mut ambiguous_keys = Vec::new();
+        for observations in [&optical, &spatial] {
+            for a in observations {
+                if (!valid(a.key)
+                    || observations
+                        .iter()
+                        .filter(|other| other.key == a.key)
+                        .count()
+                        > 1)
+                    && !ambiguous_keys.contains(&a.key)
+                {
+                    ambiguous_keys.push(a.key);
+                }
+            }
+        }
+        let ambiguous = ambiguous_keys.len();
+        let mut entries: Vec<AdapterEntry> = Vec::new();
+        for entry in optical.into_iter().chain(spatial) {
+            if ambiguous_keys.contains(&entry.key) {
+                continue;
+            }
+            if let Some(existing) = entries.iter_mut().find(|a| a.key == entry.key) {
+                existing.capabilities.optical |= entry.capabilities.optical;
+                existing.capabilities.spatial |= entry.capabilities.spatial;
+                if existing.kind.is_none() {
+                    existing.kind = entry.kind;
+                }
+                if existing.driver.is_empty() {
+                    existing.driver = entry.driver;
+                }
+            } else {
+                entries.push(entry);
+            }
+        }
+        // Filter unsupported physical observations only AFTER checking identity.
+        entries.retain(|a| a.capabilities.any());
         entries.sort_by(|a, b| {
             (&a.name, &a.driver, a.key.to_string()).cmp(&(&b.name, &b.driver, b.key.to_string()))
         });
@@ -188,6 +281,9 @@ impl State {
     /// choices fail without trying another device. OFF/CPU paths need not
     /// call this. A legacy verification harness bypasses GUI admission.
     pub fn launch_pin(&self) -> Result<Option<DeviceKey>, &'static str> {
+        self.launch_pin_for(Stage::Optical)
+    }
+    pub fn launch_pin_for(&self, stage: Stage) -> Result<Option<DeviceKey>, &'static str> {
         let choice = self
             .choice
             .ok_or("Preferencia GPU inválida. Elige Automática o una GPU.")?;
@@ -198,21 +294,38 @@ impl State {
         } = &self.inventory
         else {
             return Err(if self.refreshing() {
-                "Consultando GPU Vulkan. Espera o desactiva la generación."
+                "Consultando GPU Vulkan. Espera o usa el modo CPU."
             } else {
-                "Actualiza la lista de GPU o desactiva la generación."
+                "Actualiza la lista de GPU o usa el modo CPU."
             });
         };
-        match choice {
-            Choice::Automatic if adapters.len() == 1 && *ambiguous == 0 => {
-                Ok(Some(adapters[0].key))
+        let mut eligible = adapters.iter().filter(|a| a.capabilities.supports(stage));
+        let only = eligible.next().filter(|_| eligible.next().is_none());
+        let no_candidate = match stage {
+            Stage::Optical => {
+                "Sin GPU apta para generación. Puedes escalar por CPU sin generación."
             }
-            Choice::Automatic if adapters.is_empty() => {
-                Err("Sin GPU Vulkan compatible. Puedes escalar por CPU sin generación.")
+            Stage::Spatial => "Sin GPU apta para escalado Vulkan. Elige Automática para usar CPU.",
+        };
+        let wrong_stage = match stage {
+            Stage::Optical => {
+                "La GPU elegida no es apta para generación. Elige otra o desactiva FG."
+            }
+            Stage::Spatial => {
+                "La GPU elegida no es apta para escalado Vulkan. Elige otra o Automática (CPU)."
+            }
+        };
+        match choice {
+            Choice::Automatic if only.is_some() && *ambiguous == 0 => Ok(only.map(|a| a.key)),
+            Choice::Automatic if !adapters.iter().any(|a| a.capabilities.supports(stage)) => {
+                Err(no_candidate)
             }
             Choice::Automatic => Err("Hay varias GPU Vulkan; elige una para Frost."),
-            Choice::Pinned(key) if adapters.iter().any(|a| a.key == key) => Ok(Some(key)),
-            Choice::Pinned(_) => Err("La GPU o el controlador elegidos no están disponibles."),
+            Choice::Pinned(key) => match adapters.iter().find(|a| a.key == key) {
+                Some(a) if a.capabilities.supports(stage) => Ok(Some(key)),
+                Some(_) => Err(wrong_stage),
+                None => Err("La GPU o el controlador elegidos no están disponibles."),
+            },
         }
     }
     pub fn device_label(&self, key: DeviceKey) -> String {
@@ -237,7 +350,7 @@ impl State {
                 Inventory::Ready { adapters, .. } if adapters.is_empty() => {
                     "Automática · sin GPU compatible".into()
                 }
-                Inventory::Ready { .. } => "Automática · elige una GPU".into(),
+                Inventory::Ready { .. } => "Automática · según tarea".into(),
                 _ => "Automática".into(),
             },
             Some(Choice::Pinned(key)) => {
@@ -354,6 +467,81 @@ mod tests {
         assert!(s.status().starts_with("Preferencia GPU inválida"));
         assert!(s.choose(Choice::Automatic));
         assert_eq!(s.launch_pin(), Ok(Some(key(1, 2))));
+    }
+    #[test]
+    fn union_merges_stage_identity_and_preserves_spatial_only_device() {
+        let a = key(1, 2);
+        let b = key(3, 4);
+        let c = key(5, 6);
+        let mut s = State {
+            inventory: Inventory::union(
+                vec![entry(a, "Ambas"), entry(b, "Solo FG")],
+                vec![
+                    AdapterEntry::spatial(a, "Ambas".into(), Some("Dedicada"), true),
+                    AdapterEntry::spatial(c, "iGPU".into(), Some("Integrada"), true),
+                ],
+                Vec::new(),
+            ),
+            ..State::default()
+        };
+        assert_eq!(s.inventory.entries().len(), 3);
+        let both = s.inventory.entries().iter().find(|e| e.key == a).unwrap();
+        assert_eq!(
+            both.capabilities,
+            Capabilities {
+                optical: true,
+                spatial: true
+            }
+        );
+        assert_eq!(both.kind, Some("Dedicada"));
+        assert!(s.launch_pin().is_err());
+        assert!(s.launch_pin_for(Stage::Spatial).is_err());
+        assert!(s.choose(Choice::Pinned(c)));
+        assert_eq!(s.launch_pin_for(Stage::Spatial), Ok(Some(c)));
+        assert!(s.launch_pin().is_err());
+        assert!(s.choose(Choice::Pinned(b)));
+        assert_eq!(s.launch_pin(), Ok(Some(b)));
+        assert!(s.launch_pin_for(Stage::Spatial).is_err());
+    }
+    #[test]
+    fn automatic_filters_required_stage_and_does_not_merge_driver_mismatch() {
+        let optical = key(1, 2);
+        let spatial = key(1, 3);
+        let s = State {
+            inventory: Inventory::union(
+                vec![entry(optical, "GPU")],
+                vec![AdapterEntry::spatial(spatial, "GPU".into(), None, true)],
+                Vec::new(),
+            ),
+            ..State::default()
+        };
+        assert_eq!(s.inventory.entries().len(), 2);
+        assert_eq!(s.launch_pin(), Ok(Some(optical)));
+        assert_eq!(s.launch_pin_for(Stage::Spatial), Ok(Some(spatial)));
+        assert_ne!(
+            s.inventory.entries()[0].label(),
+            s.inventory.entries()[1].label()
+        );
+    }
+    #[test]
+    fn duplicate_in_either_discovery_pass_excludes_even_unsupported_identity() {
+        let a = key(1, 2);
+        let b = key(3, 4);
+        let s = State {
+            inventory: Inventory::union(
+                vec![entry(a, "Optical"), entry(b, "Other")],
+                vec![
+                    AdapterEntry::spatial(a, "Spatial".into(), None, true),
+                    AdapterEntry::spatial(a, "Unsupported duplicate".into(), None, false),
+                ],
+                Vec::new(),
+            ),
+            choice: Some(Choice::Pinned(a)),
+        };
+        assert_eq!(s.inventory.entries().len(), 1);
+        assert_eq!(s.inventory.entries()[0].key, b);
+        assert!(s.launch_pin().is_err());
+        assert!(s.launch_pin_for(Stage::Spatial).is_err());
     }
     #[test]
     fn stale_refresh_result_is_ignored_and_zero_key_rejected() {
