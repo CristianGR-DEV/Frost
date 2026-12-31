@@ -69,6 +69,20 @@ No laptop settings were changed. Record the existing refresh rate and VRR. Contr
 
 With physical instrumentation, count unique visible frames per measured second. Compute cadence from consecutive unique display transitions, retaining long stalls. For interval, latency and signed A/V, sort valid milliseconds per run and take the 1-based rank `ceil(p × n)` for p = 0.50, 0.95, 0.99. Report n, exclusions and timing uncertainty. Compare medians and ranges across repetitions. Sample process RSS and attributable VRAM once per second, recording peaks in MiB and counter scope. Keep shared memory separate and leave unavailable per-process VRAM null.
 
+## Capture-only microbenchmark — development, 31 December 2026
+
+Private software KWin/XWayland, Intel Core i5-11400H, CachyOS kernel 7.3.8, KWin 6.8.4, Mesa 26.3.1, XWayland 24.1.15; llvmpipe/lavapipe selected. Deterministic 1280×720 changing source; draw and RGB verification outside the timing; 8 warmups and 32 timed captures in each fresh process, ABBA order. No mapped output or interpolation. Actual MIT-SHM selected in both experimental blocks, no fallback. [Reproduce](../../frost-ui/desktop/tests/run-capture-microbench.sh) using the combined desktop test executable as described in [Verification](verification.md).
+
+| Stage (64 samples per route) | GetImage median / p95 | MIT-SHM median / p95 |
+|---|---:|---:|
+| Complete read_changed wall | 3.608 / 4.475 ms | 2.121 / 2.525 ms |
+| Capture | 3.581 / 4.452 ms | 2.105 / 2.509 ms |
+| Readback | 1.966 / 2.413 ms | 0.574 / 0.725 ms |
+| RGB conversion | 1.396 / 1.679 ms | 1.408 / 1.588 ms |
+| Test-process high-water RSS (two blocks) | 27,348 / 27,352 KiB | 23,664 / 23,784 KiB |
+
+Paired wall-median ratios GetImage / MIT-SHM were 1.671× and 1.746×. This indicates a capture-path gain on this software session; it does not measure game FPS, compositor/server memory, PSS, physical scanout, or GPU frame generation. Keep the route opt-in until repeated with relevant real workloads.
+
 ## Exchange format
 
 One JSON object per repetition and optional raw CSV events. The template contains no measurements. Use null for unavailable fields and empty CSV cells. Use an opaque run ID, pixel strings such as `1280x720`, and status `pending`, `rejected`, `invalid` or `measured`. Use relative nanoseconds per clock and stage `source`, `capture`, `generated`, `copy`, `display`, `audio` or `memory`. Never subtract timestamps across unsynchronized clocks. Share only sanitized fields, without paths, hostnames, serials, window titles or raw desktop recordings.

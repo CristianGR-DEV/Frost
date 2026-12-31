@@ -69,6 +69,20 @@ No se modificaron ajustes del portátil. Anota el refresco y el VRR actuales. So
 
 Con instrumentación física, cuenta fotogramas visibles únicos por segundo medido. Calcula la cadencia entre transiciones visibles únicas consecutivas y conserva las pausas largas. Para intervalo, latencia y A/V con signo, ordena los milisegundos válidos por ejecución y toma la posición desde uno `ceil(p × n)` para p = 0,50, 0,95 y 0,99. Indica n, exclusiones e incertidumbre temporal. Compara medianas y rangos entre repeticiones. Muestrea cada segundo el RSS del proceso y la VRAM atribuible. Registra máximos en MiB y alcance del contador. Separa la memoria compartida y usa null si falta VRAM por proceso.
 
+## Microprueba solo de captura — desarrollo, 31 de diciembre de 2026
+
+KWin/XWayland privado por software, Intel Core i5-11400H, núcleo CachyOS 7.3.8, KWin 6.8.4, Mesa 26.3.1, XWayland 24.1.15; llvmpipe/lavapipe seleccionados. Fuente cambiante determinista de 1280×720; dibujo y verificación RGB fuera del cronometraje; 8 calentamientos y 32 capturas medidas en cada proceso nuevo, orden ABBA. Sin capa de salida visible ni interpolación. MIT-SHM realmente seleccionado en ambos bloques experimentales, sin retorno a GetImage. [Reproducir](../../frost-ui/desktop/tests/run-capture-microbench.sh) con el ejecutable de pruebas de escritorio combinado como se indica en [Verificación](verification.md).
+
+| Fase (64 muestras por ruta) | GetImage mediana / p95 | MIT-SHM mediana / p95 |
+|---|---:|---:|
+| Tiempo total de read_changed | 3,608 / 4,475 ms | 2,121 / 2,525 ms |
+| Captura | 3,581 / 4,452 ms | 2,105 / 2,509 ms |
+| Lectura | 1,966 / 2,413 ms | 0,574 / 0,725 ms |
+| Conversión RGB | 1,396 / 1,679 ms | 1,408 / 1,588 ms |
+| Pico RSS del proceso de pruebas (dos bloques) | 27.348 / 27.352 KiB | 23.664 / 23.784 KiB |
+
+Las razones pareadas de mediana GetImage / MIT-SHM fueron 1,671× y 1,746×. Indica una mejora en la ruta de captura de esta sesión por software; no mide FPS del juego, memoria del compositor/servidor, PSS, presentación física ni generación GPU. Mantener la ruta opcional hasta repetirla con cargas reales relevantes.
+
 ## Formato de intercambio
 
 Un objeto JSON por repetición y eventos CSV opcionales. La plantilla no contiene mediciones. Usa null para campos no disponibles y celdas vacías en CSV. Usa un identificador opaco, dimensiones como `1280x720` y estado `pending`, `rejected`, `invalid` o `measured`. Registra nanosegundos relativos por reloj y fase `source`, `capture`, `generated`, `copy`, `display`, `audio` o `memory`. Nunca restes tiempos de relojes sin sincronizar. Comparte solo campos depurados, sin rutas, nombres de equipo, números de serie, títulos de ventana ni grabaciones del escritorio.

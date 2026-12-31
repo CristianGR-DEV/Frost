@@ -68,7 +68,11 @@ fn decision(reason: frost_vulkan_demo::gpu::SkipReason) -> &'static str {
 
 pub fn details(stats: Stats, active: bool, suspended: bool) -> Details {
     let pending = |status: &str| Details {
-        status: status.into(),
+        status: if active {
+            stats.generation_fallback.map_or_else(|| status.into(), |reason| {
+                format!("{status} · Sin generación: {reason}. Se mantienen originales y escalado.")
+            })
+        } else { status.into() },
         rows: vec![Row {
             label: "FPS físicos del monitor",
             value: NA.into(),
@@ -142,6 +146,11 @@ pub fn details(stats: Stats, active: bool, suspended: bool) -> Details {
         .map(|(label, value)| Row { label, value })
         .collect(),
     };
+    if let Some(reason) = stats.generation_fallback {
+        details.status.push_str(" · Sin generación: ");
+        details.status.push_str(reason);
+        details.status.push_str(". Se mantienen originales y escalado.");
+    }
     if stats.calibrating_baseline {
         details
             .status

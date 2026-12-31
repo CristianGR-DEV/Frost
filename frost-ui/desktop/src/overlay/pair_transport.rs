@@ -152,13 +152,37 @@ impl<C, R> Endpoint<C, R> {
         self.serve_with_clock(process, |origin| origin.elapsed());
     }
 
+    /// The real worker must use this path. Ok means resources are safe to
+    /// acknowledge (including an intentional Skip). Err is fatal: exit the
+    /// worker without acknowledgement or report, leaving reservation unknown
+    /// on the owner. Never translate a device/fence error into a fake Skip.
+    pub fn serve_fallible<E>(
+        self,
+        process: impl FnMut(&Job, C) -> Result<(Option<Vec<u8>>, R), E>,
+    ) -> Result<(), E> {
+        self.serve_fallible_with_clock(process, |origin| origin.elapsed())
+    }
+
     // Injectable clock for deterministic pure tests. Production uses the
     // exact Instant from the owner, not a second clock or a guessed FPS.
     pub(super) fn serve_with_clock(
         self,
         mut process: impl FnMut(&Job, C) -> (Option<Vec<u8>>, R),
-        mut clock: impl FnMut(Instant) -> Duration,
+        clock: impl FnMut(Instant) -> Duration,
     ) {
+        let result: Result<(), std::convert::Infallible> =
+            self.serve_fallible_with_clock(|job, context| Ok(process(job, context)), clock);
+        match result {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
+    }
+
+    fn serve_fallible_with_clock<E>(
+        self,
+        mut process: impl FnMut(&Job, C) -> Result<(Option<Vec<u8>>, R), E>,
+        mut clock: impl FnMut(Instant) -> Duration,
+    ) -> Result<(), E> {
         while let Ok(Work {
             job,
             epoch_origin,
@@ -169,7 +193,7 @@ impl<C, R> Endpoint<C, R> {
             let (pixels, report) = if job.cancelled() || clock(epoch_origin) >= job.deadline() {
                 (None, None)
             } else {
-                let (pixels, report) = process(&job, context);
+                let (pixels, report) = process(&job, context)?;
                 (pixels, Some(report))
             };
             let acknowledgement = job.acknowledge(clock(epoch_origin), pixels);
@@ -188,6 +212,7 @@ impl<C, R> Endpoint<C, R> {
                 break;
             }
         }
+        Ok(())
     }
 }
 
@@ -408,6 +433,27 @@ mod tests {
             owner.try_poll(&mut gate, ms(41), |_| true),
             Poll::Disconnected
         ));
+        assert!(gate.in_flight());
+        assert_eq!(gate.reserved_bytes(), 9);
+        assert_eq!(gate.start((1, 1)), Err(Reject::Closed));
+    }
+
+    #[test]
+    fn fatal_processor_error_disconnects_without_ack_or_report() {
+        let mut gate = gate();
+        let (mut owner, endpoint) = channel::<(), ()>();
+        let worker = thread::spawn(move || {
+            endpoint.serve_fallible_with_clock(|_, ()| Err("device lost"), |_| ms(55))
+        });
+        let job = make_job(&mut gate, slot(&plan()), ms(40), ms(65));
+        owner
+            .try_submit(&mut gate, job, Instant::now(), ())
+            .unwrap();
+        assert!(matches!(
+            await_reply(&mut owner, &mut gate, ms(56), |_| true),
+            Poll::Disconnected
+        ));
+        assert_eq!(worker.join().unwrap(), Err("device lost"));
         assert!(gate.in_flight());
         assert_eq!(gate.reserved_bytes(), 9);
         assert_eq!(gate.start((1, 1)), Err(Reject::Closed));

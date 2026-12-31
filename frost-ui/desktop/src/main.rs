@@ -977,7 +977,11 @@ impl App {
             pace_limit: p.pace_limit,
             adaptive_target: p.adaptive_target,
             generation_policy: p.generation_policy,
-            active_mode: self.active_launch.map(Launch::label),
+            active_mode: if live.is_some() && self.stats.generation_fallback.is_some() {
+                Some("Solo originales (sin FG)".into())
+            } else {
+                self.active_launch.map(Launch::label)
+            },
             capture_detail,
             input: if p.source == SOURCE[1] {
                 if p.resolution == Resolution::HD {

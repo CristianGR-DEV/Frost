@@ -12,11 +12,13 @@ The [workflow](../../.github/workflows/linux.yml) targets pushes and pull reques
 
 On Ubuntu 24.04, also install `gstreamer1.0-plugins-base` for `videotestsrc`, `videoconvertscale` and `appsink`. The `libgstreamer1.0-0` package supplies `identity` and `capsfilter`. CI checks each element with `gst-inspect-1.0` from `gstreamer1.0-tools` before building. If one is missing, check the runtime packages. Development libraries alone do not guarantee that the [desktop test](../../frost-ui/desktop/src/stream.rs) can generate synthetic video.
 
-The `stream::tests::converts_and_letterboxes_real_video` test remains enabled. CI runs default features plus combined `large-output-experimental,shm-capture-experimental` desktop tests; graphical fixtures remain ignored. A passing job provides no frame-rate or device compatibility guarantee.
+The `stream::tests::converts_and_letterboxes_real_video` test remains enabled. CI runs default features plus combined `async-x2-experimental,shm-capture-experimental` desktop tests (including large-output); graphical fixtures remain ignored. A passing job provides no frame-rate or device compatibility guarantee.
 
 ### Private shared-memory capture verification
 
 Compile a desktop test executable with both experimental features: `cargo test --release --frozen --features large-output-experimental,shm-capture-experimental --no-run` from `frost-ui/desktop`. Pass the resulting absolute Frost test-executable path to [`tests/run-virtual-shm.sh`](../../frost-ui/desktop/tests/run-virtual-shm.sh) with `full`. This requires local KWin virtual mode, XWayland and Mesa software rendering; it starts a fresh isolated session and checks exact route selection, 401×201 RGB parity, fresh frames, watchdog and cleanup. Never run these ignored tests in the physical desktop session. The SHM transport requires both the compile-time feature and `FROST_X11_SHM=1`; it falls back to fresh GetImage capture on unsupported local transport or invalid replies. No SHM upload or GPU zero-copy is implemented. As with other tests, the isolated software result does not prove display scanout or frame-rate gains.
+
+The optional capture microbenchmark uses the same isolated software session. Build the combined test executable and run [`tests/run-capture-microbench.sh`](../../frost-ui/desktop/tests/run-capture-microbench.sh) with its absolute path. It executes 8 warmups and 32 verified changing frames per ABBA block, 64 samples per route. See [Benchmarks](benchmark.md) for timings. It does not map an output overlay or initialize frame generation.
 
 ### Pending GPU and display checks
 

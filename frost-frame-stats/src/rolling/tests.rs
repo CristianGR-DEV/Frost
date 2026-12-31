@@ -62,6 +62,23 @@ fn exact_rates_and_distinct_stages() {
 }
 
 #[test]
+fn real_only_latency_is_not_diluted_by_intermediate_samples() {
+    let mut m = tracker(512);
+    for i in 0..40 {
+        let t = ms(i * 20);
+        let kind = if i % 2 == 0 { Kind::Real } else { Kind::Generated };
+        let latency = if kind == Kind::Real { 50 } else { 5 };
+        assert!(m.submit(id(i), t + ms(50), kind, Some(t + ms(50 - latency))));
+    }
+    let s = m.snapshot(ms(1000)).unwrap();
+    assert_eq!(s.real_capture_to_submit.missing, 0);
+    assert_eq!(s.real_capture_to_submit.samples.samples, 20);
+    assert_eq!(s.real_capture_to_submit.samples.p50, Some(ms(50)));
+    assert_eq!(s.capture_to_submit.samples.p50, Some(ms(5)));
+    assert_eq!(s.real_capture_to_submit.samples.p95, Some(ms(50)));
+}
+
+#[test]
 fn measured_feedback_late_partial_and_out_of_order() {
     let mut m = tracker(16);
     assert!(m.submit(id(1), ms(20), Kind::Real, Some(ms(10))));

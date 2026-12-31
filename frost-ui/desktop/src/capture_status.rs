@@ -49,7 +49,7 @@ pub fn attached(state: CaptureState) -> (Session, Option<String>) {
 /// The backend owns capture health; the GUI never decides that an unchanged
 /// static scene is a crash. Even Live with no actual output stays suspended.
 pub fn from_stats(stats: Stats, stale: bool) -> (Session, Option<String>) {
-    attached(match stats.health {
+    let (mut session, mut detail) = attached(match stats.health {
         CaptureHealth::Waiting => CaptureState::AwaitingFrame,
         CaptureHealth::Live if stale => CaptureState::UnverifiedFreshness,
         CaptureHealth::Live => stats
@@ -58,7 +58,17 @@ pub fn from_stats(stats: Stats, stale: bool) -> (Session, Option<String>) {
         CaptureHealth::UnchangedPassthrough => CaptureState::Unchanged,
         CaptureHealth::Reacquiring => CaptureState::Reacquiring,
         CaptureHealth::HiddenTarget => CaptureState::InactiveTarget,
-    })
+    });
+    if let Some(reason) = stats.generation_fallback {
+        let message = format!("Sin generación: {reason}. Se mantienen originales y escalado si la capa está activa.");
+        detail = Some(detail.map_or_else(|| message.clone(), |previous| format!("{previous} {message}")));
+        if matches!(session, Session::Running(_)) {
+            if let Some(res) = stats.output {
+                session = Session::Running(format!("Solo originales · {res}"));
+            }
+        }
+    }
+    (session, detail)
 }
 
 /// The backend watchdog can expose the source even if the capture thread is
@@ -161,6 +171,20 @@ mod tests {
         stats.health = CaptureHealth::HiddenTarget;
         freshness.observe(now + Duration::from_millis(500), stats);
         assert!(!freshness.stale());
+    }
+
+    #[test]
+    fn originals_fallback_reason_visible_without_diagnostics() {
+        let mut stats = Stats::default();
+        stats.generation_fallback = Some("Presupuesto CPU insuficiente");
+        stats.health = CaptureHealth::Live;
+        stats.output = Some(Resolution::HD);
+        let (session, detail) = from_stats(stats, false);
+        assert!(matches!(session, Session::Running(label) if label.contains("Solo originales")));
+        assert!(detail.unwrap().contains("Presupuesto CPU insuficiente"));
+        let (session, detail) = from_stats(stats, true);
+        assert!(matches!(session, Session::Suspended(_)));
+        assert!(detail.unwrap().contains("Presupuesto CPU insuficiente"));
     }
 
     #[test]

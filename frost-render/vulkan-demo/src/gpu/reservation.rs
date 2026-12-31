@@ -60,6 +60,7 @@ impl Gpu {
         slots: u32,
         grid: Grid,
     ) -> Result<ReservationPlan> {
+        self.opening.check_pilot_geometry(w, h, slots as usize)?;
         let decision = capacity::plan_reservation(
             (w, h),
             slots,

@@ -9,6 +9,7 @@ publish = false
 
 [features]
 large-output-experimental = ["dep:frost-vulkan-interop", "x11rb/randr"]
+async-x2-experimental = ["large-output-experimental"]
 shm-capture-experimental = ["dep:rustix", "x11rb/shm"]
 
 [dependencies]

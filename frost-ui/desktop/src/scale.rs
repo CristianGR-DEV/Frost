@@ -3,6 +3,7 @@
 use crate::Resolution;
 
 mod vertical;
+pub(crate) mod memory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
@@ -147,6 +148,16 @@ impl Plan {
         Ok(self.fit_window(input, source))
     }
 
+    fn validate_scale2x(self) -> Result<(), String> {
+        if self.filter == Filter::Scale2x
+            && (u32::from(self.input.width) * 2 != u32::from(self.output.width)
+                || u32::from(self.input.height) * 2 != u32::from(self.output.height))
+        {
+            return Err("Scale2x requiere ampliar exactamente al doble ambos ejes".into());
+        }
+        Ok(())
+    }
+
     /// Staged transport: monitor is the active X11 framebuffer extent, not
     /// assumed EDID native pixels. The selected client must fit within it.
     /// Memory budget derives from live available memory; optical backend
@@ -158,34 +169,62 @@ impl Plan {
         fg: bool,
         memory_bytes: u64,
     ) -> Result<(), String> {
+        self.transport_budget(monitor, fg.then_some(3), memory_bytes).map(|_| ())
+    }
+
+    /// The actual synchronous cadence mode supplies its maximum batch size.
+    /// No cadence queue is allocated for None (scaling-only or immediate X2).
+    #[cfg(feature = "large-output-experimental")]
+    pub(crate) fn transport_budget(
+        self,
+        monitor: Resolution,
+        batch_slots: Option<u32>,
+        memory_bytes: u64,
+    ) -> Result<Option<memory::QueueBudget>, String> {
         use frost_vulkan_interop::geometry::{AttachedPlan, Extent, Generation, TransportLimits};
+        self.validate_scale2x()?;
         let extent = |r: Resolution| Extent::new(r.width.into(), r.height.into());
         let limits = TransportLimits::for_monitor(extent(monitor), memory_bytes / 24)
             .map_err(|e| format!("Capacidad de salida: {e:?}"))?;
-        // Transport only. Target::prepare_optical checks the processing
-        // extent on the pinned device before publishing an FG surface.
-        let generation = Generation::Off;
-        let actual =
-            AttachedPlan::from_extents(extent(self.output), extent(self.input), generation, limits)
-                .map_err(|e| format!("Resolución no disponible: {e:?}"))?;
-        // Reserve full source readback/transport copies and X server
-        // overlay/pixmap/upload payloads. Extra frames bound the synchronous
-        // optical batch and planner cache; GPU allocations are separate.
-        let cache = if fg {
-            (64 * 1024 * 1024 / actual.processing_rgb_bytes).clamp(4, 24) + 8
+        let actual = AttachedPlan::from_extents(
+            extent(self.output), extent(self.input), Generation::Off, limits,
+        ).map_err(|e| format!("Resolución no disponible: {e:?}"))?;
+        let spatial = matches!(self.filter, Filter::Lanczos3 | Filter::Scale2x);
+        // Existing conservative readback/SHM and X upload/server payloads.
+        // Include scaler's actual table/row estimates and sample_x offsets.
+        let fixed = actual.cpu_payload_bytes(2, 4, 0, spatial)
+            .map_err(|e| format!("Memoria de transporte: {e:?}"))?;
+        let aux = if spatial {
+            use frost_render::scaling::{Filter as Kernel, Layout, Plan as Cpu};
+            let kernel = if self.filter == Filter::Lanczos3 { Kernel::Lanczos3 } else { Kernel::Scale2x };
+            Cpu::estimate(
+                (self.input.width.into(), self.input.height.into()),
+                (self.output.width.into(), self.output.height.into()),
+                kernel, Layout::Stretch, 0.,
+            ).map_err(|e| format!("Escalado: {e:?}"))?.auxiliary_bytes as u64
         } else {
-            4
+            let axes = if self.filter == Filter::Native { 0 } else {
+                (u64::from(self.output.width)+u64::from(self.output.height)) * std::mem::size_of::<Tap>() as u64
+            };
+            let rows = if self.filter == Filter::Bilinear { 16 * u64::from(self.output.width) } else { 0 };
+            axes.checked_add(rows).ok_or("Desbordamiento de memoria de escalado")?
         };
-        actual
-            .within_cpu_payload_budget(
-                2,
-                4,
-                cache as u32,
-                matches!(self.filter, Filter::Lanczos3 | Filter::Scale2x),
-                memory_bytes,
-            )
-            .map_err(|e| format!("Memoria insuficiente para esta resolución: {e:?}"))?;
-        Ok(())
+        let sample_x = u64::from(self.input.width)*std::mem::size_of::<usize>() as u64;
+        let base = fixed.checked_add(aux).and_then(|b| b.checked_add(sample_x))
+            .ok_or("Desbordamiento de memoria de transporte")?;
+        let remaining = memory_bytes.checked_sub(base)
+            .ok_or("Memoria insuficiente para captura y salida")?;
+        if let Some(slots) = batch_slots {
+            return memory::QueueBudget::select(actual.processing_rgb_bytes, slots, Some(remaining))
+                .map(Some).map_err(|e| e.to_string());
+        }
+        // Two source buffers, one possible immediate output, one spare.
+        let immediate = actual.processing_rgb_bytes.checked_mul(4)
+            .ok_or("Desbordamiento de memoria de fotogramas")?;
+        if immediate > remaining {
+            return Err("Memoria insuficiente para esta resolución".into());
+        }
+        Ok(None)
     }
 
     pub fn native(input: Resolution) -> Self {
@@ -286,6 +325,14 @@ pub enum Spatial {
     Scale2x,
 }
 
+pub(crate) fn zeroed_vec<T: Clone>(count: usize, value: T) -> Result<Vec<T>, String> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count)
+        .map_err(|_| "No se pudo reservar memoria de escalado/captura".to_owned())?;
+    buffer.resize(count, value);
+    Ok(buffer)
+}
+
 pub struct Scaler {
     spatial: Option<(frost_render::scaling::Plan, Vec<u8>)>,
     pub plan: Plan,
@@ -326,12 +373,7 @@ impl Scaler {
             return Err(format!("Salida fuera del límite de {limit}"));
         }
         let mut plan = plan;
-        if plan.filter == Filter::Scale2x
-            && (u32::from(plan.input.width) * 2 != u32::from(res.width)
-                || u32::from(plan.input.height) * 2 != u32::from(res.height))
-        {
-            return Err("Scale2x requiere ampliar exactamente al doble ambos ejes".into());
-        }
+        plan.validate_scale2x()?;
         if plan.input == plan.output {
             plan.filter = Filter::Native;
         }
@@ -350,7 +392,7 @@ impl Scaler {
                 0.,
             )
             .map_err(|e| format!("Escalado: {e:?}"))?;
-            Some((cpu, vec![0; 3 * res.pixels()]))
+            Some((cpu, zeroed_vec(3 * res.pixels(), 0u8)?))
         } else {
             None
         };
@@ -369,7 +411,7 @@ impl Scaler {
             plan,
             x,
             y,
-            rows: [vec![0; row], vec![0; row]],
+            rows: [zeroed_vec(row, 0u16)?, zeroed_vec(row, 0u16)?],
         })
     }
     pub fn set_spatial(&mut self, mode: Spatial) -> Result<(), String> {
@@ -393,7 +435,7 @@ impl Scaler {
             0.,
         )
         .map_err(|e| format!("Escalado: {e:?}"))?;
-        self.spatial = Some((plan, vec![0; 3 * o.pixels()]));
+        self.spatial = Some((plan, zeroed_vec(3 * o.pixels(), 0u8)?));
         Ok(())
     }
     pub fn write(&mut self, rgb: &[u8], bgrx: &mut [u8]) -> Result<(), String> {

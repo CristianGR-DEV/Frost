@@ -261,6 +261,12 @@ impl LiveBudgetPolicy {
     pub fn report(&self) -> LiveBudgetReport {
         self.report
     }
+    /// The GPU opening and explicit policy must both opt in. Legacy
+    /// openings never treat a missing counter as permission to dispatch.
+    pub(crate) fn allows_unavailable_counter(&self) -> bool {
+        self.config.mode == LiveBudgetMode::MaximizeDeliveredWithoutCounter
+    }
+
     pub fn reset(&mut self) {
         *self = Self::new(self.config).expect("validated config");
     }
@@ -270,6 +276,13 @@ impl LiveBudgetPolicy {
     pub(crate) fn busy(&mut self, busy: u32) {
         self.report.busy_percent = Some(busy);
     }
+    /// A failed authoritative sample is not a reading. In particular do not
+    /// retain a stale prepare-stage percentage after recheck read failure.
+    pub(crate) fn counter_failed(&mut self) -> SkipReason {
+        self.report.busy_percent = None;
+        self.reject(SkipReason::BudgetUnavailable)
+    }
+
     pub(crate) fn reject(&mut self, reason: SkipReason) -> SkipReason {
         self.report.reason = Some(reason);
         self.report.advice = match reason {
@@ -863,6 +876,20 @@ mod tests {
             p.begin(101, ms(20), measured()),
             Err(SkipReason::BudgetUnavailable)
         ));
+        assert_eq!(p.report().busy_percent, None);
+    }
+
+    #[test]
+    fn failed_authoritative_counter_clears_previous_sample() {
+        let mut p = LiveBudgetPolicy::new(
+            LiveBudgetConfig::maximize_delivered_without_counter(ms(34)),
+        ).unwrap();
+        assert!(p.allows_unavailable_counter());
+        assert!(!LiveBudgetPolicy::new(LiveBudgetConfig::maximize_delivered())
+            .unwrap().allows_unavailable_counter());
+        assert!(p.begin(45, ms(20), measured()).is_ok());
+        assert_eq!(p.report().busy_percent, Some(45));
+        assert_eq!(p.counter_failed(), SkipReason::BudgetUnavailable);
         assert_eq!(p.report().busy_percent, None);
     }
 

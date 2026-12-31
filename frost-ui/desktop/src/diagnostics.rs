@@ -129,6 +129,31 @@ impl Diagnostics {
         }
         this
     }
+    // Test-only: collect the exact existing stage measurements without
+    // interval logging or consulting any GPU device counters.
+    #[cfg(all(test, feature = "shm-capture-experimental"))]
+    pub(crate) fn for_capture_benchmark() -> Self {
+        Self {
+            enabled: true,
+            mode: "capture-benchmark",
+            epoch: 0,
+            began: Instant::now(),
+            counters: Counters::default(),
+            stages: [StageTiming::default(); STAGES],
+            cached: None,
+            busy: None,
+            busy_path: None,
+        }
+    }
+
+    #[cfg(all(test, feature = "shm-capture-experimental"))]
+    pub(crate) fn take_capture_benchmark_sample(&mut self) -> [StageTiming; 3] {
+        let [capture, readback, convert, gpu, scale, upload, present] =
+            std::mem::take(&mut self.stages);
+        assert_eq!([gpu.count, scale.count, upload.count, present.count], [0; 4]);
+        [capture, readback, convert]
+    }
+
     pub(crate) fn begin(&self) -> Option<Instant> {
         self.enabled.then(Instant::now)
     }

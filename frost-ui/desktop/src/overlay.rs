@@ -9,7 +9,7 @@ use crate::{
         rolling_session::Tracker,
         CaptureHealth, GenerationMode, GenerationOptions, GenerationPolicy, Stats,
     },
-    scale::{Plan, Scaler},
+    scale::{memory, Plan, Scaler},
     Resolution,
 };
 use frost_frame_stats::{
@@ -54,33 +54,85 @@ use x11rb::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-// Independent, test-only transport until the Vulkan worker and its lifetime are validated.
-#[cfg(test)]
+// The asynchronous route requires its own compile-time and runtime opt-in.
+#[cfg(any(test, feature = "async-x2-experimental"))]
 #[allow(dead_code)]
 mod pair_gate;
-#[cfg(test)]
+#[cfg(any(test, feature = "async-x2-experimental"))]
 #[allow(dead_code)]
 mod pair_transport;
+#[cfg(feature = "async-x2-experimental")]
+mod async_x2;
+
+// Only explicit FG admission/memory errors may switch to originals after
+// startup. Capture, target identity, and other runtime errors remain fatal.
+#[derive(Debug)]
+struct FgFallback {
+    label: &'static str,
+    detail: String,
+}
+impl std::fmt::Display for FgFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.label, self.detail)
+    }
+}
+impl std::error::Error for FgFallback {}
+fn memory_fallback(detail: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+    Box::new(FgFallback { label: "Presupuesto CPU de generación insuficiente", detail: detail.to_string() })
+}
+
+// Typed fallback after a live overlay requires a confirmed hide first.
+// Any hide failure is deliberately generic and cannot start another layer.
+fn retire_fg_failure(
+    reason: Box<dyn std::error::Error>,
+    hide: impl FnOnce() -> Result<()>,
+) -> Box<dyn std::error::Error> {
+    if reason.downcast_ref::<FgFallback>().is_some() {
+        if let Err(error) = hide() {
+            return format!("No se pudo retirar la capa; no se reinicia la captura: {error}").into();
+        }
+    }
+    reason
+}
+
+#[test]
+fn runtime_fallback_requires_confirmed_hide() {
+    let ordinary: Box<dyn std::error::Error> = "capture failed".into();
+    let error = retire_fg_failure(ordinary, || panic!("ordinary errors do not restart"));
+    assert_eq!(error.to_string(), "capture failed");
+    let retired = retire_fg_failure(memory_fallback("queue full"), || Ok(()));
+    assert!(retired.downcast_ref::<FgFallback>().is_some());
+    let refused = retire_fg_failure(memory_fallback("queue full"), || Err("X11 failed".into()));
+    assert!(refused.downcast_ref::<FgFallback>().is_none());
+    assert!(refused.to_string().contains("no se reinicia"));
+}
 
 // Both openers invoke the callback synchronously, only after device setup.
 // Once playback starts, propagate every error without restarting capture.
 fn finish_open(
     started: bool,
     result: Result<()>,
-    originals: impl FnOnce() -> Result<()>,
+    originals: impl FnOnce(&'static str) -> Result<()>,
 ) -> Result<()> {
     match result {
-        Err(reason) if !started => {
-            eprintln!("FG desactivada al abrir Vulkan. Se mantienen originales y escalado. {reason}");
-            originals()
+        Err(reason) => {
+            let label = if !started {
+                "Generación no disponible al abrir Vulkan"
+            } else if let Some(fallback) = reason.downcast_ref::<FgFallback>() {
+                fallback.label
+            } else {
+                return Err(reason);
+            };
+            eprintln!("{label}. Se mantienen originales y escalado. {reason}");
+            originals(label)
         }
-        other => other,
+        Ok(()) => Ok(()),
     }
 }
 
 fn play_optical_or_originals(
     render: impl FnOnce(&mut gpu::Gpu) -> Result<()>,
-    originals: impl FnOnce() -> Result<()>,
+    originals: impl FnOnce(&'static str) -> Result<()>,
 ) -> Result<()> {
     let mut started = false;
     let result = open_optical(|device| {
@@ -92,19 +144,23 @@ fn play_optical_or_originals(
 }
 
 #[test]
-fn only_open_failure_starts_originals() {
+fn only_admission_failure_starts_originals() {
     let mut calls = 0;
-    let result = finish_open(false, Err("counter unavailable".into()), || {
+    let result = finish_open(false, Err("counter unavailable".into()), |_| {
         calls += 1;
         Ok(())
     });
     assert!(result.is_ok());
     assert_eq!(calls, 1);
-    let result = finish_open(true, Err("capture failed".into()), || panic!("restarted"));
+    let result = finish_open(true, Err("capture failed".into()), |_| panic!("restarted"));
     assert_eq!(result.unwrap_err().to_string(), "capture failed");
-    assert!(finish_open(true, Ok(()), || panic!("restarted")).is_ok());
-    let result = finish_open(false, Err("no GPU".into()), || Err("surface failed".into()));
+    assert!(finish_open(true, Ok(()), |_| panic!("restarted")).is_ok());
+    let result = finish_open(false, Err("no GPU".into()), |_| Err("surface failed".into()));
     assert_eq!(result.unwrap_err().to_string(), "surface failed");
+    assert!(finish_open(true, Err(memory_fallback("queue full")), |reason| {
+        assert_eq!(reason, "Presupuesto CPU de generación insuficiente");
+        Ok(())
+    }).is_ok());
 }
 
 x11rb::atom_manager! { Atoms: Cookies{
@@ -244,6 +300,7 @@ fn exact_class(raw: &[u8]) -> Option<String> {
 pub struct Target {
     dead: std::cell::Cell<bool>,
     invalidated: std::cell::Cell<bool>,
+    redirected: std::cell::Cell<bool>,
     d: Display,
     id: Window,
 }
@@ -311,6 +368,7 @@ impl Target {
             id,
             dead: std::cell::Cell::new(false),
             invalidated: std::cell::Cell::new(false),
+            redirected: std::cell::Cell::new(false),
         };
         if target.rect(None)?.is_none() || !target.events()? {
             return Err("Ventana sin foco, tapada o demasiado pequeña (160 × 90 mínimo)".into());
@@ -426,19 +484,56 @@ impl Target {
         })
     }
     #[cfg(feature = "large-output-experimental")]
-    fn validate_geometry(&self, rect: Rect, plan: Plan, fg: bool) -> Result<Plan> {
-        let monitor = self.monitor_extent(rect)?;
+    fn memory_allowance() -> Result<u64> {
         let mem = std::fs::read_to_string("/proc/meminfo")?;
-        let available = mem
-            .lines()
+        let available = mem.lines()
             .find(|line| line.starts_with("MemAvailable:"))
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|kb| kb.parse::<u64>().ok())
             .and_then(|kb| kb.checked_mul(1024))
             .ok_or("No se pudo determinar presupuesto de memoria disponible")?;
+        Ok(available / 8)
+    }
+
+    #[cfg(feature = "large-output-experimental")]
+    fn validate_geometry(&self, rect: Rect, plan: Plan, fg: bool) -> Result<Plan> {
+        let monitor = self.monitor_extent(rect)?;
         let actual = plan.resolve_window(rect.size)?;
-        actual.validate_transport(monitor, fg, available / 8)?;
+        actual.validate_transport(monitor, fg, Self::memory_allowance()?)?;
         Ok(actual)
+    }
+
+    fn cadence_memory(&self, rect: Rect, plan: Plan, options: GenerationOptions)
+        -> Result<(Plan, memory::QueueBudget)>
+    {
+        let actual = plan.resolve_window(rect.size)?;
+        let slots = cadence_batch_slots(options.mode);
+        #[cfg(feature = "large-output-experimental")]
+        let queue = {
+            let monitor = self.monitor_extent(rect)?;
+            let allowance = Self::memory_allowance()?;
+            // If scaling alone cannot fit, do not report an FG-only fallback.
+            actual.validate_transport(monitor, false, allowance)?;
+            actual.transport_budget(monitor, Some(slots), allowance)
+                .map_err(memory_fallback)?
+                .ok_or("Falta presupuesto de cola")?
+        };
+        #[cfg(not(feature = "large-output-experimental"))]
+        let queue = memory::QueueBudget::select(
+            memory::rgb_bytes(actual.input.width.into(), actual.input.height.into())?,
+            slots, None,
+        ).map_err(memory_fallback)?;
+        Ok((actual, queue))
+    }
+
+    // One automatic Composite redirect per selected target/connection, even
+    // when an explicit FG admission failure starts the originals-only path.
+    fn redirect_once(&self) -> Result<()> {
+        if !self.redirected.get() {
+            self.d.c.composite_redirect_window(self.id, Redirect::AUTOMATIC)?.check()?;
+            self.redirected.set(true);
+        }
+        Ok(())
     }
 
     fn rect(&self, layer: Option<Window>) -> Result<Option<Rect>> {
@@ -831,6 +926,7 @@ impl Drop for Surface<'_> {
     }
 }
 impl<'a> Surface<'a> {
+    #[cfg(test)]
     fn new(
         target: &'a Target,
         rect: Rect,
@@ -839,6 +935,18 @@ impl<'a> Surface<'a> {
         shared: Option<Arc<Mutex<Stats>>>,
         cancel: Option<Arc<AtomicBool>>,
         fg: bool,
+    ) -> Result<Option<Self>> {
+        Self::new_validated(target, rect, plan, require_motion, shared, cancel, fg, None)
+    }
+    fn new_validated(
+        target: &'a Target,
+        rect: Rect,
+        plan: Plan,
+        require_motion: bool,
+        shared: Option<Arc<Mutex<Stats>>>,
+        cancel: Option<Arc<AtomicBool>>,
+        fg: bool,
+        validated: Option<Plan>,
     ) -> Result<Option<Self>> {
         let d = &target.d;
         let c = &d.c;
@@ -854,14 +962,21 @@ impl<'a> Surface<'a> {
         };
         // Validate processing and output dimensions/filters before allocating
         // overlay X resources. Unsupported modes leave the game visible.
-        #[cfg(feature = "large-output-experimental")]
-        let resolved = target.validate_geometry(rect, plan, fg)?;
-        #[cfg(not(feature = "large-output-experimental"))]
-        let resolved = {
-            let _ = fg;
-            plan.resolve_window(size)?
+        let resolved = if let Some(validated) = validated {
+            if validated.output != size {
+                return Ok(None);
+            }
+            validated
+        } else {
+            #[cfg(feature = "large-output-experimental")]
+            { target.validate_geometry(rect, plan, fg)? }
+            #[cfg(not(feature = "large-output-experimental"))]
+            { plan.resolve_window(size)? }
         };
         let scaler = Scaler::attached(resolved)?;
+        // Fail before creating any overlay X resources if host allocation fails.
+        let upload_bytes = size.pixels().checked_mul(4).ok_or("Tamaño de salida desbordado")?;
+        let upload = crate::scale::zeroed_vec(upload_bytes, 0u8)?;
         #[cfg(feature = "shm-capture-experimental")]
         let shm = if shm_capture::enabled() {
             match shm_capture::Capture::open(
@@ -970,7 +1085,7 @@ impl<'a> Surface<'a> {
                 })
                 .collect(),
             scaler,
-            upload: vec![0; 4 * size.pixels()],
+            upload,
             hud_cache: hud_delta::Cache::new(hud_delta::allowed(target, rect, resolved, fg)),
             #[cfg(feature = "shm-capture-experimental")]
             shm,
@@ -1010,7 +1125,7 @@ impl<'a> Surface<'a> {
                 return Err("Captura X11 incompleta".into());
             }
             let convert_started = diag.as_ref().and_then(|d| d.begin());
-            let changed = decode_rgb_if_changed(raw, size, input, sample_x, previous, rgb);
+            let changed = decode_rgb_if_changed(raw, size, input, sample_x, previous, rgb)?;
             if let Some(d) = diag.as_deref_mut() {
                 d.stage(Stage::Convert, convert_started);
                 d.stage(Stage::Capture, started);
@@ -1051,6 +1166,19 @@ impl<'a> Surface<'a> {
     }
     fn watch_tripped(&self) -> bool {
         self.watch.as_ref().is_some_and(Watchdog::tripped)
+    }
+    fn hide_for_fallback(&mut self) -> Result<()> {
+        // Latch the existing independent watchdog before any X round-trip.
+        // Do not wait/retry in a loop; if the server responds with an error
+        // the typed fallback is rejected and normal teardown still runs.
+        if let Some(watch) = &self.watch {
+            watch.state.tripped.store(true, Relaxed);
+        }
+        if self.mapped {
+            self.target.d.c.unmap_window(self.window)?.check()?;
+            self.mapped = false;
+        }
+        Ok(())
     }
     fn observe_source(&mut self, changed: bool) -> Result<bool> {
         if self.watch_tripped() {
@@ -1207,9 +1335,12 @@ impl Target {
         device: &mut gpu::Gpu,
         stop: &AtomicBool,
     ) -> Result<bool> {
-        let resolved = self.validate_geometry(rect, plan, true)?;
         if stop.load(Relaxed)
-            || !crate::live::optical_capacity::prepare(device, rect.size, resolved, mode)?
+            || !crate::live::optical_capacity::prepare(device, rect.size, plan, mode)
+                .map_err(|detail| FgFallback {
+                    label: "Capacidad óptica no disponible",
+                    detail: detail.to_string(),
+                })?
         {
             return Ok(false);
         }
@@ -1231,7 +1362,7 @@ impl Target {
     ) -> Result<bool> {
         while !stop.load(Relaxed) && self.events()? {
             if let Some(rect) = self.rect(None)? {
-                self.validate_geometry(rect, plan, true)?;
+                self.validate_geometry(rect, plan, false)?;
                 return Ok(!stop.load(Relaxed));
             }
             stats.lock().unwrap().health = CaptureHealth::HiddenTarget;
@@ -1259,17 +1390,17 @@ impl Target {
             #[cfg(test)]
             if std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
                 return self
-                    .play(stop, stats, hud, plan, true, None, None)
+                    .play(stop, stats, hud, plan, true, None, None, None)
                     .map_err(|e| e.to_string());
             }
             {
                 play_optical_or_originals(
-                    |device| self.play(stop, stats, hud, plan, true, Some(device), None),
-                    || self.play(stop, stats, hud, plan, false, None, None),
+                    |device| self.play(stop, stats, hud, plan, true, Some(device), None, None),
+                    |reason| self.play(stop, stats, hud, plan, false, None, None, Some(reason)),
                 )
             }
         } else {
-            self.play(stop, stats, hud, plan, false, None, None)
+            self.play(stop, stats, hud, plan, false, None, None, None)
         };
         result.map_err(|e| e.to_string())
     }
@@ -1296,18 +1427,18 @@ impl Target {
             #[cfg(test)]
             if std::env::var("FROST_OVERLAY_VK").as_deref() != Ok("1") {
                 return self
-                    .play(stop, stats, hud, plan, true, None, Some(options))
+                    .play(stop, stats, hud, plan, true, None, Some(options), None)
                     .map_err(|e| e.to_string());
             }
             return play_optical_or_originals(
-                |device| self.play(stop, stats, hud, plan, true, Some(device), Some(options)),
-                || self.play(stop, stats, hud, plan, false, None, None),
+                |device| self.play(stop, stats, hud, plan, true, Some(device), Some(options), None),
+                |reason| self.play(stop, stats, hud, plan, false, None, None, Some(reason)),
             )
             .map_err(|e| e.to_string());
         }
         let result = play_optical_or_originals(
             |device| self.play_cadenced(stop, stats, hud, plan, options, device),
-            || self.play(stop, stats, hud, plan, false, None, None),
+            |reason| self.play(stop, stats, hud, plan, false, None, None, Some(reason)),
         );
         result.map_err(|e| e.to_string())
     }
@@ -1324,10 +1455,7 @@ impl Target {
         if !self.events()? {
             return Ok(());
         }
-        self.d
-            .c
-            .composite_redirect_window(self.id, Redirect::AUTOMATIC)?
-            .check()?;
+        self.redirect_once()?;
         let mut stats = Stats::default();
         let clock = Instant::now();
         let mut require_motion = false;
@@ -1347,12 +1475,13 @@ impl Target {
                 continue;
             };
             self.invalidated.set(false);
+            let (resolved, queue_budget) = self.cadence_memory(rect, plan, options)?;
             #[cfg(feature = "large-output-experimental")]
-            if !self.prepare_optical(rect, plan, options.mode, device, stop)? {
+            if !self.prepare_optical(rect, resolved, options.mode, device, stop)? {
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            let Some(mut view) = Surface::new(
+            let Some(mut view) = Surface::new_validated(
                 self,
                 rect,
                 plan,
@@ -1360,6 +1489,7 @@ impl Target {
                 Some(shared.clone()),
                 Some(stop.clone()),
                 true,
+                Some(resolved),
             )?
             else {
                 thread::sleep(Duration::from_millis(10));
@@ -1372,7 +1502,8 @@ impl Target {
             stats.budget_report = None;
             let mut scratch = Vec::new();
             let internal = view.scaler.plan.input;
-            let mut cadence = Cadenced::new(options, internal).ok_or("Cadencia inválida")?;
+            let mut cadence = Cadenced::new_with_budget(options, internal, queue_budget)
+                .ok_or("Cadencia inválida")?;
             if let Some(b) = &budget {
                 if b.collecting() {
                     cadence.planner.set_enabled(false);
@@ -1455,7 +1586,7 @@ impl Target {
                     if let Some((before, _)) = cadence.frames.back() {
                         pacer.source(at.saturating_sub(*before));
                     }
-                    cadence.ingest(
+                    let ingested = cadence.ingest(
                         at,
                         std::mem::take(&mut scratch),
                         |a, b, ratios, due| {
@@ -1508,7 +1639,23 @@ impl Target {
                         &mut stats,
                         Some(&mut tracker),
                         || epoch.elapsed(),
-                    )?;
+                    );
+                    if let Err(reason) = ingested {
+                        let error = retire_fg_failure(reason, || view.hide_for_fallback());
+                        if let Some(fallback) = error.downcast_ref::<FgFallback>() {
+                            // Only after hide; never contend with the watchdog.
+                            if let Ok(mut state) = shared.try_lock() {
+                                state.output = None;
+                                state.processing = None;
+                                state.capture_size = None;
+                                state.effective_filter = None;
+                                state.rolling = None;
+                                state.health = CaptureHealth::Reacquiring;
+                                state.generation_fallback = Some(fallback.label);
+                            }
+                        }
+                        return Err(error);
+                    }
                     if let Some(report) = report {
                         if let Some(b) = &mut budget {
                             b.report(epoch.elapsed(), report);
@@ -1650,15 +1797,16 @@ impl Target {
         fg: bool,
         mut device: Option<&mut gpu::Gpu>,
         options: Option<GenerationOptions>,
+        fallback: Option<&'static str>,
     ) -> Result<()> {
         if !self.events()? {
             return Ok(());
         }
-        self.d
-            .c
-            .composite_redirect_window(self.id, Redirect::AUTOMATIC)?
-            .check()?;
-        let mut stats = Stats::default();
+        self.redirect_once()?;
+        let mut stats = Stats { generation_fallback: fallback, ..Stats::default() };
+        if fallback.is_some() {
+            *shared.lock().unwrap() = stats;
+        }
         let mut start = None;
         let mut require_motion = false;
         let mut surface_epoch = 0u64;
@@ -1679,13 +1827,17 @@ impl Target {
             };
             self.invalidated.set(false);
             #[cfg(feature = "large-output-experimental")]
+            let resolved = self.validate_geometry(rect, plan, false)?;
+            #[cfg(not(feature = "large-output-experimental"))]
+            let resolved = plan.resolve_window(rect.size)?;
+            #[cfg(feature = "large-output-experimental")]
             if let Some(g) = device.as_deref_mut() {
-                if !self.prepare_optical(rect, plan, GenerationMode::X2, g, stop)? {
+                if !self.prepare_optical(rect, resolved, GenerationMode::X2, g, stop)? {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
             }
-            let Some(mut view) = Surface::new(
+            let Some(mut view) = Surface::new_validated(
                 self,
                 rect,
                 plan,
@@ -1693,6 +1845,7 @@ impl Target {
                 Some(shared.clone()),
                 Some(stop.clone()),
                 fg,
+                Some(resolved),
             )?
             else {
                 thread::sleep(Duration::from_millis(10));
@@ -2206,7 +2359,7 @@ fn decode_rgb_if_changed(
     sample_x: &[usize],
     previous: Option<&[u8]>,
     rgb: &mut Vec<u8>,
-) -> bool {
+) -> Result<bool> {
     let rows = || {
         (0..small.height as usize).map(|y| {
             let sy = (2 * y + 1) * size.height as usize / (2 * small.height as usize);
@@ -2231,10 +2384,14 @@ fn decode_rgb_if_changed(
                 })
         };
         if same {
-            return false;
+            return Ok(false);
         }
     }
-    rgb.resize(small.pixels() * 3, 0);
+    let needed = small.pixels().checked_mul(3).ok_or("Tamaño RGB desbordado")?;
+    if rgb.capacity() < needed {
+        rgb.try_reserve_exact(needed - rgb.len())?;
+    }
+    rgb.resize(needed, 0);
     if small == size {
         for (p, &[b, g, r, _]) in rgb
             .as_chunks_mut::<3>()
@@ -2251,7 +2408,7 @@ fn decode_rgb_if_changed(
             }
         }
     }
-    true
+    Ok(true)
 }
 
 // Own the source pixels only as long as a pending planned slot can need them.
@@ -2262,8 +2419,9 @@ struct Cadenced {
     intermediate: VecDeque<Intermediate>,
     extra_real: u64,
     extra_generated: u64,
-    max_images: usize,
+    budget: memory::QueueBudget,
     image_bytes: usize,
+    memory_pressure: bool,
 }
 struct Intermediate {
     // Match the exact slot, not only its deadline.
@@ -2288,10 +2446,25 @@ struct DueFrame {
     id: Option<SubmissionId>,
 }
 
+fn cadence_batch_slots(mode: GenerationMode) -> u32 {
+    match mode {
+        GenerationMode::Off | GenerationMode::X2 => 1,
+        GenerationMode::X3 => 2,
+        GenerationMode::X4 | GenerationMode::Adaptive { .. } => 3,
+    }
+}
+
 impl Cadenced {
+    #[cfg(test)]
     fn new(options: GenerationOptions, size: Resolution) -> Option<Self> {
+        let pixels = memory::rgb_bytes(size.width.into(), size.height.into()).ok()?;
+        let budget = memory::QueueBudget::select(pixels, cadence_batch_slots(options.mode), None).ok()?;
+        Self::new_with_budget(options, size, budget)
+    }
+    fn new_with_budget(options: GenerationOptions, size: Resolution, budget: memory::QueueBudget) -> Option<Self> {
         let pixels = size.pixels().checked_mul(3)?;
-        if pixels == 0 {
+        if pixels == 0 || pixels as u64 != budget.image_bytes
+            || budget.queue_images < 2+cadence_batch_slots(options.mode) as usize {
             return None;
         }
         Some(Self {
@@ -2300,9 +2473,25 @@ impl Cadenced {
             intermediate: VecDeque::new(),
             extra_real: 0,
             extra_generated: 0,
-            max_images: (64 * 1024 * 1024 / pixels).clamp(4, 24),
+            budget,
             image_bytes: pixels,
+            memory_pressure: false,
         })
+    }
+
+    fn memory_pressure(&self) -> bool { self.memory_pressure }
+
+    // Purge obsolete slots first, then discard oldest processed work rather
+    // than make the original-frame queue grow. Inserting a new original
+    // must not evict another pending original: request fail-open instead.
+    fn reserve_cache_slot(&mut self) -> bool {
+        self.prune();
+        while !self.budget.has_slot(self.frames.len(), self.intermediate.len()) {
+            if self.intermediate.pop_front().is_none() {
+                return false;
+            }
+        }
+        true
     }
     fn drop_counts(&self) -> (u64, u64) {
         let d = self.planner.drop_counts();
@@ -2328,6 +2517,13 @@ impl Cadenced {
         tracker: Option<&mut Tracker>,
     ) -> Option<PlannedPair> {
         if self.frames.back().is_some_and(|(_, p)| p.as_ref() == rgb) {
+            return None;
+        }
+        if rgb.len() != self.image_bytes {
+            return None;
+        }
+        if !self.reserve_cache_slot() {
+            self.memory_pressure = true;
             return None;
         }
         let previous = self.frames.back().cloned();
@@ -2406,6 +2602,9 @@ impl Cadenced {
         {
             return false;
         }
+        if !self.reserve_cache_slot() {
+            return false;
+        }
         stats.generated_ready += 1;
         let id = tracker.and_then(|t| t.generated(done));
         self.intermediate.push_back(Intermediate { slot, pixels, id });
@@ -2430,6 +2629,9 @@ impl Cadenced {
         completed: impl Fn() -> Duration,
     ) -> Result<()> {
         let Some(pair) = self.plan_ingest(now, rgb, stats, tracker.as_deref_mut()) else {
+            if self.memory_pressure() {
+                return Err(memory_fallback("La cola de originales está llena"));
+            }
             return Ok(());
         };
         let (out, ms) = render(
@@ -2476,14 +2678,7 @@ impl Cadenced {
         self.intermediate.retain(|frame| {
             self.planner.queued().any(|s| s == frame.slot)
         });
-        while self.frames.len() + self.intermediate.len() > self.max_images {
-            // Never remove the latest source; discard oldest generated work first.
-            if self.intermediate.pop_front().is_none() {
-                self.frames.pop_front();
-            }
-            // Count eviction when the corresponding slot is consumed (or Planner
-            // expires that slot), not twice here.
-        }
+        debug_assert!(self.frames.len()+self.intermediate.len() <= self.budget.queue_images);
     }
     /// Exact slot metadata remains available to a future UsefulOutput check.
     fn next_frame(&mut self, now: Duration) -> Option<DueFrame> {
@@ -2706,6 +2901,138 @@ mod tests {
         d.c.destroy_window(id).unwrap().check().unwrap();
         println!("FROST_SHM_PARITY route={} 401x201 exact BGR-to-RGB, last pixel, unchanged, changed, stop and cleanup",
             if enabled { "mit-shm" } else { "get-image" });
+    }
+
+    #[cfg(feature = "shm-capture-experimental")]
+    #[test]
+    #[ignore = "solo KWin virtual privado; microprueba secuencial de captura"]
+    fn virtual_shm_capture_microbench() {
+        const WARMUP: usize = 8;
+        const SAMPLES: usize = 32;
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
+        let enabled = match std::env::var("FROST_X11_SHM").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => panic!("fixture requires explicit FROST_X11_SHM=0/1"),
+        };
+        let route = if enabled { "mit-shm" } else { "get-image" };
+
+        // This is the app-side process high-water mark, not total server
+        // memory or PSS. Each A/B block runs in a fresh test process.
+        fn rss() -> (u64, u64) {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kib = |key| {
+                let mut fields = status.lines().find(|line| line.starts_with(key))
+                    .unwrap().split_whitespace();
+                let _ = fields.next().unwrap();
+                let value = fields.next().unwrap().parse::<u64>().unwrap();
+                assert_eq!(fields.next(), Some("kB"));
+                value
+            };
+            (kib("VmRSS:"), kib("VmHWM:"))
+        }
+
+        let (rss_before, hwm_before) = rss();
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestShmCaptureBenchmark");
+        let size = Resolution { width: 1280, height: 720 };
+        assert_eq!(size.width % 2, 0);
+        d.c.configure_window(id, &ConfigureWindowAux::new()
+            .width(u32::from(size.width)).height(u32::from(size.height)))
+            .unwrap().check().unwrap();
+        let begin = Instant::now();
+        loop {
+            let (_, _, w, h) = geometry(&d, id);
+            if (w, h) == (size.width, size.height) { break; }
+            assert!(begin.elapsed() < Duration::from_secs(2), "720p client geometry not applied");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let target = Target::focused(Display::connect().unwrap()).unwrap();
+        assert_eq!(target.id, id);
+        target.d.c.composite_redirect_window(id, Redirect::AUTOMATIC)
+            .unwrap().check().unwrap();
+        let rect = target.rect(None).unwrap().unwrap();
+        assert_eq!(rect.size, size);
+        let mut view = Surface::new(&target, rect, Plan::native(size), false, None, None, false)
+            .unwrap().unwrap();
+        assert_eq!(view.scaler.plan.input, size);
+        assert_eq!(view.shm.is_some(), enabled);
+
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_gc(gc, id, &CreateGCAux::new()).unwrap().check().unwrap();
+        let half = size.width / 2;
+        let fill = |color: [u8; 3], x| {
+            let value = u32::from_be_bytes([0, color[0], color[1], color[2]]);
+            d.c.change_gc(gc, &ChangeGCAux::new().foreground(value)).unwrap().check().unwrap();
+            d.c.poly_fill_rectangle(id, gc, &[Rectangle {
+                x, y: 0, width: half, height: size.height
+            }]).unwrap().check().unwrap();
+        };
+        let mut previous = Vec::with_capacity(size.pixels() * 3);
+        let mut scratch = Vec::with_capacity(size.pixels() * 3);
+        let mut diag = Diagnostics::for_capture_benchmark();
+        let mut measured = Vec::with_capacity(SAMPLES);
+        for i in 0..WARMUP + SAMPLES {
+            // Different left/right colors every sample. Every block uses
+            // the same deterministic sequence; draw and server checks
+            // complete before timing begins.
+            let i = i as u8;
+            let left = [17u8.wrapping_add(i.wrapping_mul(37)),
+                        91u8.wrapping_add(i.wrapping_mul(13)),
+                        203u8.wrapping_add(i.wrapping_mul(29))];
+            let right = [left[2] ^ 0x5a, left[0] ^ 0xa5, left[1] ^ 0xdd];
+            fill(left, 0);
+            fill(right, half as i16);
+            let start = Instant::now();
+            let changed = view.read_changed(
+                (!previous.is_empty()).then_some(previous.as_slice()),
+                &mut scratch,
+                Some(&mut diag),
+            ).unwrap();
+            let wall_ms = start.elapsed().as_secs_f64() * 1000.;
+            let [capture, readback, convert] = diag.take_capture_benchmark_sample();
+            assert_eq!([capture.count, readback.count, convert.count], [1; 3]);
+            assert!(changed);
+            assert_eq!(view.shm.is_some(), enabled, "capture transport changed during block");
+
+            // Check every returned RGB pixel once, outside measured time.
+            // Avoid an extra GetImage here: the odd-size test already checks
+            // independent route parity, and that would bias this benchmark.
+            assert_eq!(scratch.len(), size.pixels() * 3);
+            for row in scratch.chunks_exact(usize::from(size.width) * 3) {
+                let (l, r) = row.split_at(usize::from(half) * 3);
+                assert!(l.chunks_exact(3).all(|p| p == left));
+                assert!(r.chunks_exact(3).all(|p| p == right));
+            }
+            if usize::from(i) >= WARMUP {
+                measured.push([wall_ms, capture.total_ms, readback.total_ms, convert.total_ms]);
+            }
+            std::mem::swap(&mut previous, &mut scratch);
+        }
+        assert_eq!(measured.len(), SAMPLES);
+        let (rss_after, hwm_after) = rss();
+        // No overlay was mapped: only the capture/read/CPU conversion path.
+        assert!(!view.mapped);
+        drop(view);
+        assert!(layer(&d, id).is_none());
+        d.c.free_gc(gc).unwrap().check().unwrap();
+        d.c.destroy_window(id).unwrap().check().unwrap();
+
+        // Emit after all timings so printing and parsing cannot bias samples.
+        println!(concat!("FROST_SHM_BENCH_META {{\"route\":\"{}\",\"width\":{},\"height\":{},",
+            "\"warmup\":{},\"samples\":{},\"rss_before_kib\":{},\"hwm_before_kib\":{},",
+            "\"rss_after_kib\":{},\"hwm_after_kib\":{}}}"),
+            route, size.width, size.height, WARMUP, SAMPLES,
+            rss_before, hwm_before, rss_after, hwm_after);
+        for (i, [wall, capture, readback, convert]) in measured.into_iter().enumerate() {
+            println!(concat!("FROST_SHM_BENCH_SAMPLE {{\"index\":{},\"wall_ms\":{:.6},",
+                "\"capture_ms\":{:.6},\"readback_ms\":{:.6},\"convert_ms\":{:.6}}}"),
+                i, wall, capture, readback, convert);
+        }
     }
 
     #[test]
@@ -3495,7 +3822,7 @@ mod tests {
             &[0, 4],
             Some(&previous),
             &mut scratch
-        ));
+        ).unwrap());
         assert_eq!(scratch, [5; 12]);
         assert_eq!(scratch.as_ptr(), ptr);
         let mut another = raw;
@@ -3507,7 +3834,7 @@ mod tests {
             &[0, 4],
             Some(&previous),
             &mut scratch
-        ));
+        ).unwrap());
         another[2] = 31;
         assert!(decode_rgb_if_changed(
             &another,
@@ -3516,7 +3843,7 @@ mod tests {
             &[0, 4],
             Some(&previous),
             &mut scratch
-        ));
+        ).unwrap());
         assert_eq!(scratch[0], 31);
         assert_eq!(scratch.as_ptr(), ptr);
         let small = Resolution {
@@ -3530,7 +3857,7 @@ mod tests {
             &[4],
             Some(&[120, 110, 100]),
             &mut scratch
-        ));
+        ).unwrap());
     }
     #[test]
     fn budget_bridge_keeps_baseline_unknown_until_real_copy_evidence() {
@@ -3679,6 +4006,54 @@ mod tests {
             (2, 3, 0)
         );
         assert!(stats.physical_presented.is_none());
+    }
+
+    #[test]
+    fn cadence_memory_admission_never_evicts_pending_originals_to_fit() {
+        let options = GenerationOptions::new(GenerationMode::X2, 60);
+        let size = Resolution { width: 2, height: 2 };
+        let queue = memory::QueueBudget::select(12, 1, Some(120)).unwrap();
+        assert_eq!(queue.queue_images, 3);
+        let mut c = Cadenced::new_with_budget(options, size, queue).unwrap();
+        let mut stats = Stats::default();
+        c.planner.set_enabled(false);
+        for (now, value) in [(0,1),(40,2),(80,3)] {
+            c.plan_ingest(Duration::from_millis(now), vec![value;12], &mut stats, None);
+        }
+        assert_eq!(c.frames.len(), 3);
+        assert_eq!(c.frames.front().unwrap().1[0], 1);
+        assert_eq!(c.frames.back().unwrap().1[0], 3);
+        let failure = c.ingest(Duration::from_millis(120), vec![4;12],
+            |_,_,_,_| panic!("No allocation/renderer after original queue is full"),
+            &mut stats, None, || Duration::from_millis(120)).unwrap_err();
+        assert!(failure.downcast_ref::<FgFallback>().is_some());
+        assert!(c.memory_pressure());
+        assert_eq!(c.frames.len(), 3);
+        assert_eq!(c.frames.front().unwrap().1[0], 1);
+        assert_eq!(c.frames.back().unwrap().1[0], 3);
+        assert_eq!(stats.captured, 3);
+    }
+
+    #[test]
+    fn cadence_memory_discards_generated_before_pending_originals() {
+        let options = GenerationOptions::new(GenerationMode::X2, 60);
+        let size = Resolution { width: 2, height: 2 };
+        let queue = memory::QueueBudget::select(12, 1, Some(120)).unwrap();
+        let mut c = Cadenced::new_with_budget(options, size, queue).unwrap();
+        let mut stats = Stats::default();
+        let ms = Duration::from_millis;
+        c.plan_ingest(ms(0), vec![1;12], &mut stats, None);
+        let pair = c.plan_ingest(ms(40), vec![2;12], &mut stats, None).unwrap();
+        assert_eq!(pair.slots.len(), 1);
+        assert!(c.accept_generated(pair.slots[0], Arc::from(vec![9;12]), ms(50), &mut stats, None));
+        assert_eq!(c.frames.len(), 2);
+        assert_eq!(c.intermediate.len(), 1);
+        c.plan_ingest(ms(80), vec![3;12], &mut stats, None);
+        assert_eq!(c.frames.len(), 3);
+        assert!(c.intermediate.is_empty());
+        assert_eq!(c.frames.front().unwrap().1[0], 1);
+        assert_eq!(c.frames.back().unwrap().1[0], 3);
+        assert!(!c.memory_pressure());
     }
 
     #[test]
