@@ -39,10 +39,10 @@ impl Preset {
         match self {
             Self::Off => "Oculto",
             Self::Fps => "Solo FPS",
-            Self::Hardware => "CPU / AMD DRM · horizontal",
-            Self::Temps => "Temperaturas",
-            Self::Graphs => "Gráficas",
-            Self::Extended => "Detallado",
+            Self::Hardware => "Rendimiento",
+            Self::Temps => "Rendimiento + temperaturas",
+            Self::Graphs => "Con gráficas",
+            Self::Extended => "Completo",
             Self::Custom => "Personalizado",
         }
     }
@@ -175,6 +175,17 @@ impl MetricId {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MetricMask(pub u32);
 impl MetricMask {
+    pub const CORE: Self = Self((1 << MetricId::Source as u8)
+        | (1 << MetricId::RealCopied as u8)
+        | (1 << MetricId::GeneratedCopied as u8)
+        | (1 << MetricId::TotalCopied as u8));
+    pub const GRAPHS: u32 = 1 << 20;
+    pub const VALID_BITS: u32 = (1 << 21) - 1;
+    pub fn graphs(self) -> bool { self.0 & Self::GRAPHS != 0 }
+    pub fn set_graphs(&mut self, show: bool) {
+        if show { self.0 |= Self::GRAPHS; } else { self.0 &= !Self::GRAPHS; }
+    }
+    pub fn migrate_legacy_custom(self) -> Self { Self(self.0 | Self::CORE.0) }
     pub fn contains(self, id: MetricId) -> bool {
         self.0 & (1 << id as u8) != 0
     }
@@ -201,7 +212,7 @@ impl Default for Config {
             position: Position::TopLeft,
             scale_percent: 100,
             opacity_percent: 82,
-            custom: MetricMask::default(),
+            custom: MetricMask::CORE,
         }
     }
 }
@@ -458,8 +469,7 @@ const CORE: &[MetricId] = &[
     MetricId::RealCopied,
     MetricId::GeneratedCopied,
     MetricId::TotalCopied,
-    MetricId::Physical,
-];
+ ];
 const HARDWARE: &[MetricId] = &[MetricId::Cpu, MetricId::Gpu, MetricId::Ram, MetricId::Vram];
 const TEMPS: &[MetricId] = &[MetricId::CpuTemp, MetricId::GpuTemp, MetricId::GpuHotspot];
 const EXTRA: &[MetricId] = &[
@@ -472,25 +482,57 @@ const EXTRA: &[MetricId] = &[
     MetricId::Drops,
     MetricId::Backlog,
 ];
-fn fields(preset: Preset, custom: MetricMask) -> Vec<MetricId> {
-    let mut list = CORE.to_vec();
-    match preset {
-        Preset::Off => list.clear(),
-        Preset::Fps | Preset::Graphs => (),
-        Preset::Hardware => list.extend_from_slice(HARDWARE),
-        Preset::Temps => list.extend_from_slice(TEMPS),
-        Preset::Extended => {
-            list.extend_from_slice(HARDWARE);
-            list.extend_from_slice(TEMPS);
-            list.extend_from_slice(EXTRA);
+impl Preset {
+    /// Curated cumulative choices, retaining the serialized enum order.
+    pub fn metrics(self, custom: MetricMask) -> MetricMask {
+        if self == Self::Off { return MetricMask::default(); }
+        if self == Self::Custom { return custom; }
+        let mut mask = MetricMask::CORE;
+        if matches!(self, Self::Hardware | Self::Temps | Self::Graphs | Self::Extended) {
+            for id in HARDWARE { mask.set(*id, true); }
         }
-        Preset::Custom => list.extend(
-            MetricId::ALL
-                .into_iter()
-                .filter(|id| !CORE.contains(id) && custom.contains(*id)),
-        ),
+        if matches!(self, Self::Temps | Self::Graphs | Self::Extended) {
+            for id in TEMPS { mask.set(*id, true); }
+        }
+        if self == Self::Extended {
+            for id in EXTRA { mask.set(*id, true); }
+        }
+        mask.set_graphs(matches!(self, Self::Graphs | Self::Extended));
+        mask
     }
-    list
+}
+/// Structural support, not a claim that a sample is currently available.
+/// Once a sensor has produced a valid reading, keep its row for this Meter;
+/// a missing reading will display N/D rather than jumping the layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Availability(MetricMask);
+impl Availability {
+    pub fn supports(self, id: MetricId) -> bool {
+        match id {
+            MetricId::Physical => false, // no physical scan-out feedback in Frost
+            MetricId::Gpu | MetricId::GpuTemp | MetricId::GpuHotspot |
+            MetricId::Vram | MetricId::CpuTemp => self.0.contains(id),
+            _ => true,
+        }
+    }
+    pub fn from_metrics(metrics: &Metrics) -> Self {
+        let mut result = Self::default();
+        for id in [MetricId::Gpu, MetricId::GpuTemp, MetricId::GpuHotspot,
+                   MetricId::Vram, MetricId::CpuTemp] {
+            result.0.set(id, metrics.number(id).is_some_and(|v| valid(id, v)));
+        }
+        result
+    }
+    pub fn observe(&mut self, metrics: &Metrics) {
+        self.0.0 |= Self::from_metrics(metrics).0.0;
+    }
+}
+fn fields(preset: Preset, custom: MetricMask, availability: Availability) -> Vec<MetricId> {
+    let mask = preset.metrics(custom);
+    CORE.iter().chain(HARDWARE).chain(TEMPS).chain(EXTRA)
+        .copied()
+        .filter(|id| mask.contains(*id) && availability.supports(*id))
+        .collect()
 }
 fn scale(px: u32, percent: u32) -> u32 {
     (px * percent).div_ceil(100)
@@ -506,6 +548,16 @@ pub fn layout(
     viewport: (u32, u32),
     state: FrameState,
 ) -> Option<RenderSpec> {
+    layout_with_availability(config, metrics, history, viewport, state, Availability::from_metrics(metrics))
+}
+pub fn layout_with_availability(
+    config: Config,
+    metrics: &Metrics,
+    history: &History,
+    viewport: (u32,u32),
+    state: FrameState,
+    availability: Availability,
+) -> Option<RenderSpec> {
     if config.preset == Preset::Off || config.opacity_percent == 0 {
         return None;
     }
@@ -513,13 +565,18 @@ pub fn layout(
     if vw < 100 || vh < 100 {
         return None;
     }
-    let ids = fields(config.preset, config.custom);
-    let with_graphs = matches!(config.preset, Preset::Graphs | Preset::Extended);
+    let ids = fields(config.preset, config.custom, availability);
+    let with_graphs = config.preset.metrics(config.custom).graphs();
+    if ids.is_empty() && !with_graphs { return None; }
+    let hero_visible = ids.contains(&MetricId::TotalCopied);
+    let small: Vec<_> = ids.iter().copied().filter(|id| matches!(id,
+        MetricId::Source | MetricId::RealCopied | MetricId::GeneratedCopied)).collect();
+    let extras_ids: Vec<_> = ids.iter().copied().filter(|id| !CORE.contains(id)).collect();
     let graphs_count = if with_graphs { 2 } else { 0 };
     // Compact two-tier hero band; hardware/temperature/detail rows below.
     // No repeated spreadsheet-like columns. Fit the selected preset without
     // hiding unavailable metrics or falsely treating copies as display FPS.
-    let extras = ids.len().saturating_sub(CORE.len()) as u32;
+    let extras = extras_ids.len() as u32;
     let mut chosen = None;
     for p in (65..=u32::from(config.scale_percent.clamp(65, 200))).rev() {
         let margin = scale(10, p);
@@ -533,8 +590,8 @@ pub fn layout(
             p,
         );
         let header = scale(21, p);
-        let hero = scale(62, p);
-        let trio = scale(42, p);
+        let hero = if hero_visible { scale(62, p) } else { 0 };
+        let trio = if small.is_empty() { 0 } else { scale(42, p) };
         let line = scale(29, p);
         let graph_h = scale(67, p);
         let rows = extras.div_ceil(2);
@@ -570,35 +627,17 @@ pub fn layout(
     let cx = x + pad;
     let cells = ids
         .into_iter()
-        .enumerate()
-        .map(|(i, id)| {
+        .map(|id| {
             let (r, style) = match id {
                 MetricId::TotalCopied => (
-                    Rect {
-                        x: cx,
-                        y: start,
-                        width: body * 3 / 5,
-                        height: hero,
-                    },
+                    Rect { x: cx, y: start, width: body, height: hero },
                     CellStyle::Hero,
                 ),
-                MetricId::Physical => (
-                    Rect {
-                        x: cx + body * 3 / 5,
-                        y: start,
-                        width: body - body * 3 / 5,
-                        height: hero,
-                    },
-                    CellStyle::Compact,
-                ),
                 MetricId::Source | MetricId::RealCopied | MetricId::GeneratedCopied => {
-                    let col = match id {
-                        MetricId::Source => 0,
-                        MetricId::RealCopied => 1,
-                        _ => 2,
-                    };
-                    let left = body * col / 3;
-                    let right = body * (col + 1) / 3;
+                    let col = small.iter().position(|v| *v == id)? as u32;
+                    let columns = small.len() as u32;
+                    let left = body * col / columns;
+                    let right = body * (col + 1) / columns;
                     (
                         Rect {
                             x: cx + left,
@@ -610,7 +649,7 @@ pub fn layout(
                     )
                 }
                 _ => {
-                    let j = i as u32 - CORE.len() as u32;
+                    let j = extras_ids.iter().position(|v| *v == id)? as u32;
                     let col = j % 2;
                     let left = body * col / 2;
                     let right = body * (col + 1) / 2;
@@ -637,7 +676,7 @@ pub fn layout(
             } else {
                 None
             };
-            Cell {
+            Some(Cell {
                 metric: id,
                 label: id.label(),
                 value: metrics.value(id, state),
@@ -645,9 +684,9 @@ pub fn layout(
                 color: id.color(),
                 style,
                 fraction,
-            }
+            })
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     let mut graphs = Vec::new();
     if with_graphs {
         let gy = start + hero + trio + rows * line;
@@ -821,7 +860,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             s.cells.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
-            ["40.0", "40.0", "39.0", "79.0", "N/D"]
+            ["40.0", "40.0", "39.0", "79.0"]
         );
         assert_eq!(s.cells.iter().map(|c| c.metric).collect::<Vec<_>>(), CORE);
     }
@@ -908,6 +947,29 @@ mod tests {
         }
     }
     #[test]
+    fn unavailable_rows_stay_hidden_and_missing_supported_rows_stay_put() {
+        let c = Config { preset: Preset::Extended, ..Default::default() };
+        let empty = Metrics::default();
+        let a = layout(c, &empty, &History::default(), (640,360), FrameState::Live).unwrap();
+        assert!(!a.cells.iter().any(|c| matches!(c.metric,
+            MetricId::Gpu | MetricId::GpuTemp | MetricId::GpuHotspot | MetricId::Vram | MetricId::Physical)));
+        let mut avail = Availability::default();
+        avail.observe(&Metrics { gpu_percent: Some(0.), ..Default::default() });
+        let b = layout_with_availability(c, &empty, &History::default(), (640,360), FrameState::Live, avail).unwrap();
+        let gpu = b.cells.iter().find(|c| c.metric == MetricId::Gpu).unwrap();
+        assert_eq!(gpu.value, "N/D");
+        assert!(!b.cells.iter().any(|c| c.metric == MetricId::GpuHotspot));
+        let mut mask = MetricMask::default();
+        mask.set(MetricId::GeneratedCopied, true);
+        mask.set_graphs(true);
+        let x = layout(Config { preset: Preset::Custom, custom: mask, ..Default::default() },
+            &Metrics { generated_copied_fps: Some(0.), ..Default::default() }, &History::default(),
+            (640,360), FrameState::Live).unwrap();
+        assert_eq!(x.cells.len(), 1);
+        assert_eq!(x.cells[0].value, "0.0");
+        assert_eq!(x.graphs.len(), 2);
+    }
+    #[test]
     fn history_bounded_gapped_and_paused() {
         let mut h = History::default();
         for _ in 0..250 {
@@ -992,7 +1054,7 @@ mod tests {
         assert_eq!(seg[1].slopes, (0., 0.));
     }
     #[test]
-    fn custom_always_keeps_core_and_adds_only_selected() {
+    fn custom_exact_selection_and_legacy_migration() {
         let mut custom = MetricMask::default();
         custom.set(MetricId::Gpu, true);
         let s = layout(
@@ -1007,7 +1069,10 @@ mod tests {
             FrameState::Live,
         )
         .unwrap();
-        assert_eq!(s.cells.len(), CORE.len() + 1);
+        assert_eq!(s.cells.len(), 1);
+        assert!(custom.migrate_legacy_custom().contains(MetricId::TotalCopied));
+        assert!(custom.migrate_legacy_custom().contains(MetricId::Gpu));
+        assert!(custom.migrate_legacy_custom().contains(MetricId::GeneratedCopied));
         assert_eq!(s.cells.last().unwrap().metric, MetricId::Gpu);
         assert!(layout(
             Config {

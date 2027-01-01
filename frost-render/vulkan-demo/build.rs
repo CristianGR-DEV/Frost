@@ -44,4 +44,19 @@ fn main() {
             .expect("spirv-val")
             .success());
     }
+    if env::var_os("CARGO_FEATURE_NATIVE_PAIR_EXPERIMENTAL").is_some() {
+        println!("cargo:rerun-if-changed=native-warp.comp");
+        for (name, source, define) in [
+            ("native-field", "midpoint.comp", Some("-DNATIVE_FIELD")),
+            ("native-warp", "native-warp.comp", None),
+        ] {
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.spv"));
+            let mut compiler = Command::new("glslc");
+            if let Some(define) = define { compiler.arg(define); }
+            assert!(compiler.args(["--target-env=vulkan1.1", source, "-o"])
+                .arg(&out).status().expect("glslc native pair").success());
+            assert!(Command::new("spirv-val").args(["--target-env", "vulkan1.1"])
+                .arg(out).status().expect("spirv-val native pair").success());
+        }
+    }
 }

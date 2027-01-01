@@ -7,6 +7,8 @@ pub struct Scaler {
     selected_key: Option<DeviceKey>,
     intermediate_bytes: usize,
     nis: Option<NisConfig>,
+    // Retain the loader until Drop destroys the device and instance.
+    _entry: Entry,
     instance: Instance,
     device: Device,
     queue: vk::Queue,
@@ -70,7 +72,7 @@ impl Scaler {
         nis: Option<NisConfig>,
     ) -> Result<Self, Error> {
         selection.validate()?;
-        let entry = Entry::linked();
+        let entry = load_entry()?;
         let info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
         // SAFETY: all create-info chains and slices live through the calls.
         let instance = unsafe {
@@ -102,6 +104,7 @@ impl Scaler {
             selected_key,
             intermediate_bytes,
             nis,
+            _entry: entry,
             instance,
             device,
             queue,

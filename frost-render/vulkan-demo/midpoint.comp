@@ -3,7 +3,14 @@
 #error STATIC_TILE_SKIP is only validated for the native grid
 #endif
 layout(local_size_x=8, local_size_y=8) in;
+#ifdef NATIVE_FIELD
+// Inactive experimental producer. Only the low RGB pair is readable here.
+// Motion is full A->B in Q16.16 LOW-pixel units at the midpoint.
+layout(binding=0, std430) readonly buffer Frames { uint pixels[]; };
+layout(binding=1, std430) writeonly buffer FieldOut { ivec4 field[]; };
+#else
 layout(binding=0, std430) buffer Frames { uint pixels[]; };
+#endif
 layout(push_constant) uniform Params { ivec2 size; int radius; int slots; int halo; int epoch; ivec2 phases[3];
 #if defined(FLOW) || defined(CONFIDENCE)
     int density; int refine;
@@ -131,6 +138,20 @@ bool stableUi(ivec2 p,ivec2 local) {
 #endif
 
 void synthesize(ivec2 p, ivec2 local, ivec2 motion) {
+#ifdef NATIVE_FIELD
+    // A tile score only provides a candidate; check both endpoints for
+    // each pixel before exporting it. Unknown is never motion zero/known.
+    int index=p.y*size.x+p.x;
+    bool valid=scores[0].y>0 && scores[0].x<=scores[0].y*255;
+    ivec2 pa=2*p-motion, pb=2*p+motion;
+    valid=valid && inside(pa) && inside(pb);
+    if(valid) {
+        ivec3 rgbA=interpolate(0,2*local-motion);
+        ivec3 rgbB=interpolate(1,2*local+motion);
+        valid=all(lessThanEqual(abs(rgbA-rgbB),ivec3(40)));
+    }
+    field[index]=ivec4(valid ? motion*65536 : ivec2(0),int(valid),epoch);
+#else
     int area = size.x*size.y;
     int base = (6*area+3)/4+p.y*size.x+p.x;
 #ifdef CONFIDENCE
@@ -169,12 +190,22 @@ void synthesize(ivec2 p, ivec2 local, ivec2 motion) {
         }
         pixels[base+slot*area] = uint(rgb.r | rgb.g<<8 | rgb.b<<16 | (tag|epoch)<<24);
     }
+#endif
 }
 
 #ifdef FLOW
 #include "flow.glsl"
 #else
 void main() {
+#ifdef NATIVE_FIELD
+    // Uniform validation before any shared-memory barrier. Host validates
+    // the same layout. Producer is bounded to one midpoint low-resolution pair.
+    if(any(lessThan(size,ivec2(1)))||any(greaterThan(size,ivec2(1280,720)))||
+       radius<1||radius>8||halo!=(radius+1)/2||slots!=1||epoch<=0||
+       any(notEqual(phases[0],ivec2(1,2))))return;
+    if(uint(pixels.length())<(6u*uint(size.x*size.y)+3u)/4u||
+       uint(field.length())<uint(size.x*size.y))return;
+#endif
     int lane = int(gl_LocalInvocationIndex);
     ivec2 start = 8*ivec2(gl_WorkGroupID.xy);
     ivec2 extent = min(size-start, ivec2(8));

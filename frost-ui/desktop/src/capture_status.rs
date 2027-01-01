@@ -49,6 +49,15 @@ pub fn attached(state: CaptureState) -> (Session, Option<String>) {
 /// The backend owns capture health; the GUI never decides that an unchanged
 /// static scene is a crash. Even Live with no actual output stays suspended.
 pub fn from_stats(stats: Stats, stale: bool) -> (Session, Option<String>) {
+    if stats.native_passthrough {
+        return (
+            Session::Suspended("Juego original · sin capa".into()),
+            Some(format!(
+                "{}. Frost deja visible el juego original: no se captura ni se copia. Generados por Frost: 0/s; FPS del juego y del monitor: N/D. El HUD de Frost no está visible. Detén Frost para cambiar los ajustes.",
+                stats.generation_fallback.unwrap_or("Generación retirada"),
+            )),
+        );
+    }
     let (mut session, mut detail) = attached(match stats.health {
         CaptureHealth::Waiting => CaptureState::AwaitingFrame,
         CaptureHealth::Live if stale => CaptureState::UnverifiedFreshness,
@@ -185,6 +194,22 @@ mod tests {
         let (session, detail) = from_stats(stats, true);
         assert!(matches!(session, Session::Suspended(_)));
         assert!(detail.unwrap().contains("Presupuesto CPU insuficiente"));
+    }
+
+    #[test]
+    fn native_passthrough_never_claims_stalled_game_or_active_copy() {
+        let stats = Stats {
+            native_passthrough: true,
+            generation_fallback: Some("No se puede medir la carga de la GPU seleccionada"),
+            ..Stats::default()
+        };
+        let (session, Some(detail)) = from_stats(stats, false) else { panic!("detail") };
+        assert_eq!(session, Session::Suspended("Juego original · sin capa".into()));
+        assert!(detail.contains("no se captura ni se copia"));
+        assert!(detail.contains("No se puede medir la carga"));
+        assert!(detail.contains("Generados por Frost: 0/s"));
+        assert!(detail.contains("FPS del juego y del monitor: N/D"));
+        assert!(!detail.contains("Sin imágenes nuevas"));
     }
 
     #[test]

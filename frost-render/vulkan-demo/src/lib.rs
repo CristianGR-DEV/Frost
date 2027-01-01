@@ -4,3 +4,6 @@ pub mod adapters;
 pub mod capacity;
 pub mod gpu;
 pub mod live_budget;
+
+#[cfg(feature = "native-pair-experimental")]
+pub mod native_pair;

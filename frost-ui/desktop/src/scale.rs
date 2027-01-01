@@ -333,8 +333,23 @@ pub(crate) fn zeroed_vec<T: Clone>(count: usize, value: T) -> Result<Vec<T>, Str
     Ok(buffer)
 }
 
+enum SpatialKernel {
+    Direct(frost_render::scaling::Plan),
+    Buffered(frost_render::scaling::Plan, Vec<u8>),
+}
+
+impl SpatialKernel {
+    fn new(cpu: frost_render::scaling::Plan, direct: bool, output: Resolution) -> Result<Self, String> {
+        if direct {
+            Ok(Self::Direct(cpu))
+        } else {
+            Ok(Self::Buffered(cpu, zeroed_vec(3 * output.pixels(), 0u8)?))
+        }
+    }
+}
+
 pub struct Scaler {
-    spatial: Option<(frost_render::scaling::Plan, Vec<u8>)>,
+    spatial: Option<SpatialKernel>,
     pub plan: Plan,
     x: Vec<Tap>,
     y: Vec<Tap>,
@@ -392,7 +407,7 @@ impl Scaler {
                 0.,
             )
             .map_err(|e| format!("Escalado: {e:?}"))?;
-            Some((cpu, zeroed_vec(3 * res.pixels(), 0u8)?))
+            Some(SpatialKernel::new(cpu, filter == Kernel::Scale2x, res)?)
         } else {
             None
         };
@@ -416,17 +431,19 @@ impl Scaler {
     }
     pub fn set_spatial(&mut self, mode: Spatial) -> Result<(), String> {
         use frost_render::scaling::{Filter as Kernel, Layout, Plan as Cpu};
-        self.spatial = None;
         let (i, o) = (self.plan.input, self.plan.output);
-        if mode == Spatial::Profile || i == o {
+        let restore = mode == Spatial::Profile && self.plan.filter == Filter::Scale2x;
+        if (mode == Spatial::Profile && !restore) || i == o {
+            self.spatial = None;
             return Ok(());
         }
-        let filter =
-            if mode == Spatial::Scale2x && i.width * 2 == o.width && i.height * 2 == o.height {
-                Kernel::Scale2x
-            } else {
-                Kernel::Bilinear
-            };
+        let double = i.width.checked_mul(2) == Some(o.width)
+            && i.height.checked_mul(2) == Some(o.height);
+        let filter = if restore || (mode == Spatial::Scale2x && double) {
+            Kernel::Scale2x
+        } else {
+            Kernel::Bilinear
+        };
         let plan = Cpu::new(
             (i.width as usize, i.height as usize),
             (o.width as usize, o.height as usize),
@@ -435,21 +452,25 @@ impl Scaler {
             0.,
         )
         .map_err(|e| format!("Escalado: {e:?}"))?;
-        self.spatial = Some((plan, zeroed_vec(3 * o.pixels(), 0u8)?));
+        self.spatial = Some(SpatialKernel::new(plan, filter == Kernel::Scale2x, o)?);
         Ok(())
     }
     pub fn write(&mut self, rgb: &[u8], bgrx: &mut [u8]) -> Result<(), String> {
-        if rgb.len() != self.plan.input.pixels() * 3 || bgrx.len() != self.plan.output.pixels() * 4
+        if self.plan.input.pixels().checked_mul(3) != Some(rgb.len())
+            || self.plan.output.pixels().checked_mul(4) != Some(bgrx.len())
         {
             return Err("Tamaño incorrecto al preparar la salida".into());
         }
         let is_scaled = self.spatial.is_some();
-        let rgb = if let Some((cpu, pixels)) = &mut self.spatial {
-            cpu.render(rgb, pixels)
-                .map_err(|e| format!("Escalado: {e:?}"))?;
-            pixels.as_slice()
-        } else {
-            rgb
+        let rgb = match &mut self.spatial {
+            Some(SpatialKernel::Direct(cpu)) => {
+                return cpu.scale2x_bgrx(rgb, bgrx).map_err(|e| format!("Escalado: {e:?}"));
+            }
+            Some(SpatialKernel::Buffered(cpu, pixels)) => {
+                cpu.render(rgb, pixels).map_err(|e| format!("Escalado: {e:?}"))?;
+                pixels.as_slice()
+            }
+            None => rgb,
         };
         let input = rgb.as_chunks::<3>().0;
         let out = bgrx.as_chunks_mut::<4>().0;
@@ -529,6 +550,87 @@ mod tests {
             .unwrap();
         output.as_chunks::<4>().0.to_vec()
     }
+    fn scale2x_inputs(w: u16, h: u16) -> (Scaler, Vec<u8>) {
+        let input = Resolution { width: w, height: h };
+        let plan = Plan::new(input, Filter::Scale2x, 8);
+        let s = Scaler::attached(plan).unwrap();
+        let mut seed = 1234567u32;
+        let rgb = (0..input.pixels()).flat_map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let k = (seed >> 30) as u8;
+            [k * 33, 255 - k, k * 7]
+        }).collect();
+        (s, rgb)
+    }
+
+    fn reference_bgrx(cpu: &mut frost_render::scaling::Plan, src: &[u8], tmp: &mut [u8],
+                      dst: &mut [u8]) {
+        cpu.render(src, tmp).unwrap();
+        for (&[r, g, b], pixel) in tmp.as_chunks::<3>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+            *pixel = [b, g, r, 0];
+        }
+    }
+
+    #[test]
+    fn scale2x_direct_parity() {
+        for (w, h) in [(1, 1), (1, 7), (9, 1), (3, 3), (5, 7), (17, 13), (321, 179)] {
+            let (mut scaler, mut src) = scale2x_inputs(w, h);
+            let mut tmp = vec![0; scaler.plan.output.pixels() * 3];
+            let mut expected = vec![0; scaler.plan.output.pixels() * 4];
+            let mut actual = vec![0xff; expected.len()];
+            for _ in 0..3 {
+                let Some(SpatialKernel::Direct(cpu)) = &mut scaler.spatial else { panic!("expected direct Scale2x") };
+                reference_bgrx(cpu, &src, &mut tmp, &mut expected);
+                scaler.write(&src, &mut actual).unwrap();
+                assert_eq!(expected, actual, "{w}x{h}");
+                src.reverse();
+            }
+            scaler.set_spatial(Spatial::Bilinear).unwrap();
+            scaler.set_spatial(Spatial::Profile).unwrap();
+            let mut guarded = vec![0xa5; actual.len() + 2];
+            src.reverse();
+            scaler.write(&src, &mut guarded[1..=actual.len()]).unwrap();
+            assert_eq!(&guarded[1..=actual.len()], expected.as_slice());
+            assert_eq!((guarded[0], guarded[actual.len() + 1]), (0xa5, 0xa5));
+            let saved = guarded.clone();
+            assert!(scaler.write(&src, &mut guarded).is_err());
+            assert_eq!(saved, guarded);
+            assert!(scaler.write(&src[1..], &mut actual).is_err());
+            assert!(scaler.write(&src, &mut actual[1..]).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual Scale2x CPU kernel comparison, no presentation"]
+    fn scale2x_direct_cost() {
+        use std::{hint::black_box, time::Instant};
+        for (w, h) in [(321, 179), (640, 360), (960, 540)] {
+            let (mut scaler, src) = scale2x_inputs(w, h);
+            let mut tmp = vec![0; scaler.plan.output.pixels() * 3];
+            let mut dst = vec![0; scaler.plan.output.pixels() * 4];
+            let mut times = [[0u128; 31]; 2];
+            for i in 0..36 {
+                for k in [i % 2, 1 - i % 2] {
+                    let start = Instant::now();
+                    if k == 0 {
+                        let Some(SpatialKernel::Direct(cpu)) = &mut scaler.spatial else { panic!("expected direct Scale2x") };
+                        reference_bgrx(cpu, black_box(&src), &mut tmp, black_box(&mut dst));
+                    } else {
+                        scaler.write(black_box(&src), black_box(&mut dst)).unwrap();
+                    }
+                    black_box(&dst);
+                    if i >= 5 {
+                        times[k][i - 5] = start.elapsed().as_nanos();
+                    }
+                }
+            }
+            for (label, mut ns) in ["rgb_then_bgrx", "direct"].into_iter().zip(times) {
+                ns.sort_unstable();
+                println!("Scale2x {w}x{h} {label} n=31 p50_ns={} p95_ns={}", ns[15], ns[29]);
+            }
+        }
+    }
+
     #[test]
     fn spatial_scale2x_and_resize() {
         let input = Resolution {

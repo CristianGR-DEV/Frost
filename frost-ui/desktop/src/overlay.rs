@@ -69,6 +69,11 @@ mod pair_gate;
 mod pair_transport;
 #[cfg(feature = "async-x2-experimental")]
 mod async_x2;
+mod capture_governor;
+#[cfg(feature = "native-flow-capture-experimental")]
+mod native_capture;
+#[cfg(feature = "native-pair-worker-experimental")]
+mod native_worker;
 
 #[cfg(feature = "gpu-scaling-experimental")]
 pub(crate) fn spatial_gate() -> &'static crate::gpu_spatial_worker::Gate {
@@ -119,6 +124,33 @@ fn runtime_fallback_requires_confirmed_hide() {
     assert!(refused.to_string().contains("no se reinicia"));
 }
 
+#[cfg(feature = "async-x2-experimental")]
+#[derive(Debug)]
+struct AsyncSurfacePaused;
+#[cfg(feature = "async-x2-experimental")]
+impl std::fmt::Display for AsyncSurfacePaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Captura pausada hasta recuperar la misma ventana")
+    }
+}
+#[cfg(feature = "async-x2-experimental")]
+impl std::error::Error for AsyncSurfacePaused {}
+
+#[cfg(feature = "async-x2-experimental")]
+fn async_transition(stopping: bool, alive: bool, invalidated: bool, same_rect: bool) -> bool {
+    !stopping && alive && (invalidated || !same_rect)
+}
+
+#[cfg(all(test, feature = "async-x2-experimental"))]
+#[test]
+fn async_focus_transition_restarts_only_live_invalidated_target() {
+    assert!(async_transition(false, true, true, true)); // focus already restored
+    assert!(async_transition(false, true, false, false)); // Alt+Tab or geometry
+    assert!(!async_transition(true, true, true, false)); // explicit stop
+    assert!(!async_transition(false, false, true, false)); // destroyed target
+    assert!(!async_transition(false, true, false, true)); // stale capture, no transition
+}
+
 enum CadenceBackend<'a> {
     Synchronous(&'a mut gpu::Gpu),
     #[cfg(feature = "async-x2-experimental")]
@@ -154,6 +186,78 @@ fn clear_async_live_state(stats: &mut Stats) {
     stats.diagnostics = None;
 }
 
+// Test the *requested* filter, not the resolved filter: FG may internally
+// process at 50% and bilinearly restore the window size even with "Sin ampliación".
+fn native_fg_fallback(plan: Plan, fallback: Option<&'static str>) -> bool {
+    fallback.is_some() && plan.effective_filter() == crate::scale::Filter::Native
+}
+
+const NATIVE_FLOW_UNAVAILABLE: &str =
+    "FG retirada: procesamiento reducido sin reconstrucción nativa";
+const NATIVE_NO_PROCESSING: &str =
+    "Juego nativo sin capa: HUD de Frost no disponible sin procesamiento";
+
+// Compare the requested filter, before resolve_window converts a reduced
+// Native plan to Bilinear. Never disguise reduced RGB as original pixels.
+fn native_flow_unavailable(requested: Plan, resolved: Plan) -> bool {
+    requested.effective_filter() == crate::scale::Filter::Native
+        && resolved.input != resolved.output
+}
+fn native_flow_error() -> Box<dyn std::error::Error> {
+    Box::new(FgFallback {
+        label: NATIVE_FLOW_UNAVAILABLE,
+        detail: "La escala de flujo reducida aún no conserva originales a resolución nativa".into(),
+    })
+}
+
+#[test]
+fn native_flow_guard_does_not_change_requested_profile() {
+    use crate::scale::{Filter, ProcessingSize};
+    let size = Resolution { width: 1920, height: 1080 };
+    let reduced = Plan::window_processing(ProcessingSize::Percent(50), Filter::Native);
+    let unchanged = reduced;
+    let resolved = reduced.resolve_window(size).unwrap();
+    assert_eq!(resolved.input, Resolution { width: 960, height: 540 });
+    assert_eq!(resolved.effective_filter(), Filter::Bilinear);
+    assert!(native_flow_unavailable(reduced, resolved));
+    assert_eq!(reduced, unchanged);
+    let full = Plan::window_processing(ProcessingSize::Percent(100), Filter::Native);
+    assert!(!native_flow_unavailable(full, full.resolve_window(size).unwrap()));
+    let scaled = Plan::window_processing(ProcessingSize::Percent(50), Filter::Bilinear);
+    assert!(!native_flow_unavailable(scaled, scaled.resolve_window(size).unwrap()));
+    assert!(native_flow_error().downcast_ref::<FgFallback>().is_some());
+}
+
+fn native_retirement(
+    plan: Plan,
+    fallback: Option<&'static str>,
+    hide: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if native_fg_fallback(plan, fallback) {
+        let reason = Box::new(FgFallback {
+            label: fallback.expect("explicit retirement"),
+            detail: "Se retira la capa sin copiar originales".into(),
+        });
+        return Err(retire_fg_failure(reason, hide));
+    }
+    Ok(())
+}
+
+#[test]
+fn native_retirement_respects_the_requested_filter() {
+    use crate::scale::{Filter, ProcessingSize};
+    let native = Plan::window_processing(ProcessingSize::Percent(50), Filter::Native);
+    let scaled = Plan::window_processing(ProcessingSize::Percent(50), Filter::Bilinear);
+    assert!(!native_fg_fallback(native, None));
+    assert!(native_fg_fallback(native, Some("no gain")));
+    assert!(!native_fg_fallback(scaled, Some("no gain")));
+    assert!(native_retirement(scaled, Some("no gain"), || panic!("keep scaling")).is_ok());
+    let refused = native_retirement(native, Some("no gain"), || Err("X11 failed".into())).unwrap_err();
+    assert!(refused.downcast_ref::<FgFallback>().is_none());
+    let retired = native_retirement(native, Some("no gain"), || Ok(())).unwrap_err();
+    assert_eq!(retired.downcast_ref::<FgFallback>().unwrap().label, "no gain");
+}
+
 // Both openers invoke the callback synchronously, only after device setup.
 // Once playback starts, propagate every error without restarting capture.
 fn finish_open(
@@ -164,13 +268,17 @@ fn finish_open(
     match result {
         Err(reason) => {
             let label = if !started {
-                "Generación no disponible al abrir Vulkan"
+                if reason.to_string().contains("GPU load monitor unavailable") {
+                    "No se puede medir la carga de la GPU seleccionada"
+                } else {
+                    "Generación no disponible al abrir Vulkan"
+                }
             } else if let Some(fallback) = reason.downcast_ref::<FgFallback>() {
                 fallback.label
             } else {
                 return Err(reason);
             };
-            eprintln!("{label}. Se mantienen originales y escalado. {reason}");
+            eprintln!("{label}. Se mantiene el juego original; escalado solo si se aplica una capa. {reason}");
             originals(label)
         }
         Ok(()) => Ok(()),
@@ -216,10 +324,12 @@ fn only_admission_failure_starts_originals() {
 
 x11rb::atom_manager! { Atoms: Cookies{
     _NET_CLIENT_LIST, _NET_ACTIVE_WINDOW, _NET_WM_NAME, UTF8_STRING,
-    _NET_WM_PID,_NET_WM_STATE,_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER,
+    _NET_WM_PID,_NET_WM_STATE,_NET_WM_STATE_SKIP_TASKBAR,_NET_WM_STATE_SKIP_PAGER,_NET_WM_STATE_HIDDEN,
     _NET_WM_WINDOW_TYPE,_NET_WM_WINDOW_TYPE_NORMAL,_NET_WM_WINDOW_TYPE_TOOLTIP,WM_TRANSIENT_FOR,
 }}
 use std::sync::mpsc;
+mod window_selection;
+pub use window_selection::{list_windows, WindowEntry, WindowIdentity};
 
 // The GUI may be busy rendering when the countdown expires. Only this
 // one-shot worker samples the target. Dropping it cancels without capturing.
@@ -229,6 +339,9 @@ pub struct Deadline {
 }
 impl Deadline {
     pub fn new(end: Instant) -> Self {
+        Self::new_with_selected(end, None)
+    }
+    pub fn new_with_selected(end: Instant, selected: Option<WindowIdentity>) -> Self {
         let (cancel, timer) = mpsc::channel();
         let (send, result) = mpsc::channel();
         thread::spawn(move || {
@@ -238,18 +351,28 @@ impl Deadline {
                     Err(mpsc::RecvTimeoutError::Timeout)
                 )
             };
-            if !expired(end - Duration::from_millis(200)) {
+            let lead = if selected.is_some() {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(1)
+            };
+            if !expired(end.checked_sub(lead).unwrap_or(end)) {
                 return;
             }
-            let display = Display::connect();
-            if !expired(end) {
-                return;
-            }
-            if end.elapsed() > Duration::from_millis(50) {
-                let _ = send.send(Err("Detección tardía. Vuelve a iniciar.".into()));
-                return;
-            }
-            let target = display.and_then(Target::focused).map_err(|e| e.to_string());
+            // Prepare the lifetime witness before expiry, on the very same
+            // connection that will bind and capture the automatic target.
+            let target = match selected {
+                Some(identity) => {
+                    let display = Display::connect();
+                    if !expired(end) { return; }
+                    display.and_then(|display| Target::selected(display, identity))
+                }
+                None => {
+                    let armed = Display::connect().and_then(AutoSnapshot::arm);
+                    if !expired(end) { return; }
+                    armed.and_then(|armed| armed.finish(Some(end)))
+                }
+            }.map_err(|e| e.to_string());
             let _ = send.send(target);
         });
         Self {
@@ -283,51 +406,107 @@ impl Display {
             .c
             .get_property(false, self.root, property, AtomEnum::WINDOW, 0, 4096)?
             .reply()?;
-        Ok(r.value32().map(|it| it.collect()).unwrap_or_default())
+        if r.type_ == 0 && r.value.is_empty() {
+            return Ok(Vec::new());
+        }
+        if r.type_ != AtomEnum::WINDOW.into() || r.format != 32 || r.bytes_after != 0 {
+            return Err("Lista EWMH de ventanas incompleta o inválida".into());
+        }
+        let values = r.value32().ok_or("Lista EWMH de ventanas inválida")?.collect();
+        Ok(values)
     }
-    fn identify(&self, id: Window) -> Result<()> {
-        if id == self.root || id == 0 {
-            return Err("No es una ventana".into());
+
+    fn focused_client(&self, deadline: Option<Instant>) -> Result<Window> {
+        check_snapshot_time(deadline, Instant::now())?;
+        let active = self.windows(self.a._NET_ACTIVE_WINDOW)?;
+        // Bound both sides of the actual active-property round trip. A
+        // queued/stalled request cannot silently sample a later window.
+        check_snapshot_time(deadline, Instant::now())?;
+        let &[id] = active.as_slice() else {
+            return Err("Sin ventana activa X11 o XWayland".into());
+        };
+        // EWMH identifies the actual managed client, not the WM frame or a
+        // small focused child. Never search arbitrary siblings or the root.
+        if id <= 1 || id == self.root || !self.windows(self.a._NET_CLIENT_LIST)?.contains(&id) {
+            return Err("Activa una ventana X11 o XWayland antes de llegar a cero".into());
         }
-        let pid = self
-            .c
-            .get_property(false, id, self.a._NET_WM_PID, AtomEnum::CARDINAL, 0, 1)?
-            .reply()?
-            .value32()
-            .and_then(|mut p| p.next())
-            .unwrap_or(0);
-        let mut bytes = self
-            .c
-            .get_property(false, id, self.a._NET_WM_NAME, self.a.UTF8_STRING, 0, 256)?
-            .reply()?
-            .value;
-        if bytes.is_empty() {
-            bytes = self
-                .c
-                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)?
-                .reply()?
-                .value;
+        Ok(id)
+    }
+
+}
+
+fn check_snapshot_time(deadline: Option<Instant>, observed: Instant) -> Result<()> {
+    if deadline.is_some_and(|end| observed.saturating_duration_since(end) > Duration::from_millis(50)) {
+        return Err("Detección tardía. Vuelve a iniciar.".into());
+    }
+    Ok(())
+}
+
+/// One bounded, private connection witnesses existing client lifetimes before
+/// the timer expires. The active property is not sampled until expiry. A new
+/// or reused XID without a continuous witness is never substituted.
+struct AutoSnapshot {
+    d: Display,
+    watched: Vec<Window>,
+}
+impl AutoSnapshot {
+    fn arm(d: Display) -> Result<Self> {
+        let mut clients = d.windows(d.a._NET_CLIENT_LIST)?;
+        if clients.len() > 512 {
+            return Err("Demasiadas ventanas X11 para una detección inequívoca.".into());
         }
-        let title = String::from_utf8_lossy(&bytes).replace(char::is_control, " ");
-        if pid == std::process::id()
-            || title.trim().is_empty()
-            || title.starts_with("Frost ·")
-            || title.starts_with("Frost -")
-        {
-            return Err("Ventana no seleccionable".into());
+        clients.sort_unstable();
+        clients.dedup();
+        let mut watched = Vec::with_capacity(clients.len());
+        for id in clients {
+            if id <= 1 || id == d.root { continue; }
+            // Destruction before a successful subscription is not witnessed;
+            // refuse that ID rather than trying to subscribe at expiry.
+            if d.c.change_window_attributes(id, &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::STRUCTURE_NOTIFY))?.check().is_ok() {
+                watched.push(id);
+            }
         }
-        let kind = self
-            .c
-            .get_property(false, id, self.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 0, 1)?
-            .reply()?;
-        if kind
-            .value32()
-            .and_then(|mut v| v.next())
-            .is_some_and(|t| t != self.a._NET_WM_WINDOW_TYPE_NORMAL)
-        {
-            return Err("Activa una ventana normal X11 o XWayland".into());
+        Ok(Self { d, watched })
+    }
+
+    fn finish(self, deadline: Option<Instant>) -> Result<Target> {
+        let id = self.d.focused_client(deadline)?;
+        if !self.watched.contains(&id) {
+            return Err("La ventana activa cambió durante la preparación; vuelve a iniciar.".into());
         }
-        Ok(())
+        // The snapshot and client-list round trips synchronize already-sent
+        // events. Refuse a destroyed ID even if its number is reused, and
+        // bound the work if a busy server inundates this connection.
+        let mut drained = false;
+        for _ in 0..4096 {
+            match self.d.c.poll_for_event()? {
+                Some(Event::DestroyNotify(event)) if event.window == id => {
+                    return Err("La ventana activa se cerró durante la detección; vuelve a iniciar.".into());
+                }
+                Some(Event::Error(e)) => return Err(format!("X11: {:?}", e.error_kind).into()),
+                Some(_) => {}
+                None => { drained = true; break; }
+            }
+        }
+        if !drained {
+            return Err("Demasiados eventos X11; vuelve a iniciar.".into());
+        }
+        // Drop only this connection's subscriptions to other clients before
+        // handing it to the capture worker. Keep the chosen subscription
+        // continuously through bind and all subsequent pixel checks.
+        for other in self.watched.into_iter().filter(|&other| other != id) {
+            if let Ok(cookie) = self.d.c.change_window_attributes(other,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT)) {
+                cookie.ignore_error();
+            }
+        }
+        let target = Target::bind(self.d, id, false)?;
+        match target.checked_rect(None)? {
+            Ok(_) if target.events()? => Ok(target),
+            Ok(_) => Err("La ventana activa se cerró durante la detección.".into()),
+            Err(reason) => Err(reason.detail().into()),
+        }
     }
 }
 
@@ -350,6 +529,8 @@ fn exact_class(raw: &[u8]) -> Option<String> {
 
 pub struct Target {
     pin: Option<DeviceKey>,
+    explicit: bool,
+    selection: Option<WindowIdentity>,
     dead: std::cell::Cell<bool>,
     invalidated: std::cell::Cell<bool>,
     redirected: std::cell::Cell<bool>,
@@ -363,14 +544,61 @@ struct Rect {
     size: Resolution,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotVisible {
+    ActiveClient,
+    InputFocus,
+    Hidden,
+    TooSmall(Resolution),
+    NonRectangular,
+    OtherScreen,
+    UnmanagedFrame,
+    Covered,
+}
+impl NotVisible {
+    fn may_wait(self) -> bool {
+        matches!(self, Self::ActiveClient | Self::InputFocus | Self::Hidden | Self::Covered)
+    }
+
+    fn detail(self) -> String {
+        match self {
+            Self::ActiveClient => "La ventana perdió el foco activo de X11/XWayland.".into(),
+            Self::InputFocus => "El foco de entrada no está en el cliente X11 activo; vuelve al juego antes de que termine la cuenta atrás.".into(),
+            Self::Hidden => "La ventana está oculta o no visible; restáurala antes de iniciar.".into(),
+            Self::TooSmall(size) => format!("El cliente mide {size}; el mínimo es 160 × 90."),
+            Self::NonRectangular => "La ventana tiene una región no rectangular.".into(),
+            Self::OtherScreen => "La ventana no está en la pantalla X11 seleccionada.".into(),
+            Self::UnmanagedFrame => "No se pudo identificar el marco del cliente X11.".into(),
+            Self::Covered => "Otra ventana X11 tapa el cliente; cierra el menú o vuelve al juego.".into(),
+        }
+    }
+}
+
+fn validate_client_geometry(root: Window, expected_root: Window, border: u16, depth: u8,
+    size: Resolution) -> Result<()>
+{
+    if border != 0 || !matches!(depth, 24 | 32) || root != expected_root {
+        return Err(format!("Formato de cliente X11 incompatible ({size}, profundidad {depth}, borde {border})").into());
+    }
+    #[cfg(not(feature = "large-output-experimental"))]
+    if size.width > Scaler::CLIENT_LIMIT.width || size.height > Scaler::CLIENT_LIMIT.height {
+        return Err(format!("Ventana {size} supera el límite actual de salida {}", Scaler::CLIENT_LIMIT).into());
+    }
+    if size.width < 160 || size.height < 90 {
+        return Err(NotVisible::TooSmall(size).detail().into());
+    }
+    Ok(())
+}
+
 impl Target {
+    #[cfg(test)]
     fn focused(d: Display) -> Result<Self> {
-        let active = d.windows(d.a._NET_ACTIVE_WINDOW)?;
-        let &[id] = active.as_slice() else {
-            return Err("Sin ventana activa X11 o XWayland".into());
-        };
+        AutoSnapshot::arm(d)?.finish(None)
+    }
+
+    fn bind(d: Display, id: Window, explicit: bool) -> Result<Self> {
         if id <= 1 || id == d.root || !d.windows(d.a._NET_CLIENT_LIST)?.contains(&id) {
-            return Err("Activa una ventana X11 o XWayland antes de llegar a cero".into());
+            return Err("El cliente X11 ya no está en la lista de ventanas.".into());
         }
         // StructureNotify belongs only to our own connection. Destruction
         // invalidates this binding permanently, even if X reuses the number.
@@ -380,7 +608,7 @@ impl Target {
                 .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE),
         )?
         .check()?;
-        d.identify(id)?;
+        d.identify_client(id)?;
         let screen = &d.c.setup().roots[d.screen];
         let visual = screen
             .allowed_depths
@@ -415,28 +643,36 @@ impl Target {
             )?
             .check()?;
         }
-        let target = Self {
+        Ok(Self {
             pin: None,
+            explicit,
+            selection: None,
             d,
             id,
             dead: std::cell::Cell::new(false),
             invalidated: std::cell::Cell::new(false),
             redirected: std::cell::Cell::new(false),
-        };
-        if target.rect(None)?.is_none() || !target.events()? {
-            return Err("Ventana sin foco, tapada o demasiado pequeña (160 × 90 mínimo)".into());
-        }
-        Ok(target)
+        })
     }
-    /// Read exact profile hints only for the already bound, still-focused
+    /// Read exact profile hints only for the already bound, still-valid
     /// target. These client properties are advisory, not authentication and
     /// never grant capture permission. No scanning other windows or paths.
     pub fn identity(&self) -> Option<(Option<std::path::PathBuf>, Option<String>)> {
         use std::{fs, os::unix::fs::MetadataExt};
         let valid = || {
-            self.events().ok() == Some(true)
-                && !self.invalidated.get()
-                && self.rect(None).ok().flatten().is_some()
+            if self.events().ok() != Some(true) {
+                return false;
+            }
+            if self.explicit {
+                // An explicitly selected client can be hidden/unfocused. Its
+                // advisory profile metadata remains attributable to that exact
+                // live client; this grants no capture while backgrounded.
+                return self.selection.as_ref().is_some_and(|identity| identity.matches(&self.d))
+                    && self.d.windows(self.d.a._NET_CLIENT_LIST)
+                    .is_ok_and(|clients| clients.contains(&self.id))
+                    && self.events().ok() == Some(true);
+            }
+            !self.invalidated.get() && self.rect(None).ok().flatten().is_some()
         };
         if !valid() {
             return None;
@@ -500,6 +736,9 @@ impl Target {
             match event {
                 Event::DestroyNotify(e) if e.window == self.id => {
                     self.dead.set(true);
+                    if self.explicit {
+                        return Err("La ventana seleccionada se cerró; vuelve a seleccionarla.".into());
+                    }
                     return Ok(false);
                 }
                 Event::ConfigureNotify(e) if e.window == self.id => self.invalidated.set(true),
@@ -589,10 +828,41 @@ impl Target {
         Ok(())
     }
 
+    // Release only Frost's own automatic Composite redirect. This route
+    // creates no overlay, captures no pixels and polls target lifetime only.
+    fn keep_native_visible(
+        &self,
+        stop: &AtomicBool,
+        shared: &Mutex<Stats>,
+        reason: &'static str,
+    ) -> Result<()> {
+        if self.redirected.get() {
+            self.d.c.composite_unredirect_window(self.id, Redirect::AUTOMATIC)?.check()?;
+            self.redirected.set(false);
+        }
+        eprintln!("FROST_LIFECYCLE event=native_passthrough reason={reason:?} capture=false hud=false fg=false");
+        let mut state = shared.lock().unwrap();
+        clear_async_live_state(&mut state);
+        state.requested_gpu = self.pin;
+        state.scaling_device = None;
+        state.scaling_fallback = None;
+        state.generation_fallback = Some(reason);
+        state.native_passthrough = true;
+        drop(state);
+        while !stop.load(Relaxed) && self.events()? {
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
     fn rect(&self, layer: Option<Window>) -> Result<Option<Rect>> {
+        Ok(self.checked_rect(layer)?.ok())
+    }
+
+    fn checked_rect(&self, layer: Option<Window>) -> Result<std::result::Result<Rect, NotVisible>> {
         let d = &self.d;
         if d.windows(d.a._NET_ACTIVE_WINDOW)? != [self.id] {
-            return Ok(None);
+            return Ok(Err(NotVisible::ActiveClient));
         }
         let mut focus = d.c.get_input_focus()?.reply()?.focus;
         for _ in 0..16 {
@@ -600,40 +870,29 @@ impl Target {
                 break;
             }
             if focus <= 1 || focus == d.root {
-                return Ok(None);
+                return Ok(Err(NotVisible::InputFocus));
             }
             focus = d.c.query_tree(focus)?.reply()?.parent;
         }
         if focus != self.id {
-            return Ok(None);
+            return Ok(Err(NotVisible::InputFocus));
         }
         let attr = d.c.get_window_attributes(self.id)?.reply()?;
         if attr.map_state != MapState::VIEWABLE || attr.override_redirect {
-            return Ok(None);
+            return Ok(Err(NotVisible::Hidden));
         }
         let g = d.c.get_geometry(self.id)?.reply()?;
-        if g.border_width != 0 || !matches!(g.depth, 24 | 32) || g.root != d.root {
-            return Err("Formato de ventana X11 incompatible".into());
-        }
-        #[cfg(not(feature = "large-output-experimental"))]
-        if g.width > Scaler::CLIENT_LIMIT.width || g.height > Scaler::CLIENT_LIMIT.height {
-            return Err(format!(
-                "Ventana {} × {} supera el límite actual de salida {}",
-                g.width,
-                g.height,
-                Scaler::CLIENT_LIMIT
-            )
-            .into());
-        }
+        let size = Resolution { width: g.width, height: g.height };
         if g.width < 160 || g.height < 90 {
-            return Ok(None);
+            return Ok(Err(NotVisible::TooSmall(size)));
         }
+        validate_client_geometry(g.root, d.root, g.border_width, g.depth, size)?;
         if d.c.shape_query_extents(self.id)?.reply()?.bounding_shaped {
-            return Ok(None);
+            return Ok(Err(NotVisible::NonRectangular));
         }
         let pos = d.c.translate_coordinates(self.id, d.root, 0, 0)?.reply()?;
         if !pos.same_screen {
-            return Ok(None);
+            return Ok(Err(NotVisible::OtherScreen));
         }
         // Walk from the client through any WM frame. Refuse to cover an
         // overlapping X11 popup even when it does not take input focus.
@@ -647,20 +906,20 @@ impl Target {
         }
         let stack = d.c.query_tree(d.root)?.reply()?.children;
         let Some(index) = stack.iter().position(|&w| w == frame) else {
-            return Ok(None);
+            return Ok(Err(NotVisible::UnmanagedFrame));
         };
         for &w in &stack[index + 1..] {
             if Some(w) == layer {
                 continue;
             }
             let Ok(a) = d.c.get_window_attributes(w)?.reply() else {
-                return Ok(None);
+                return Ok(Err(NotVisible::Covered));
             };
             if a.class == WindowClass::INPUT_ONLY || a.map_state != MapState::VIEWABLE {
                 continue;
             }
             let Ok(other) = d.c.get_geometry(w)?.reply() else {
-                return Ok(None);
+                return Ok(Err(NotVisible::Covered));
             };
             let overlaps = |x: i16, width: u16, y: i16, length: u16| {
                 i32::from(x) < i32::from(y) + i32::from(length) + 2 * i32::from(other.border_width)
@@ -669,10 +928,10 @@ impl Target {
             if overlaps(pos.dst_x, g.width, other.x, other.width)
                 && overlaps(pos.dst_y, g.height, other.y, other.height)
             {
-                return Ok(None);
+                return Ok(Err(NotVisible::Covered));
             }
         }
-        Ok(Some(Rect {
+        Ok(Ok(Rect {
             x: pos.dst_x,
             y: pos.dst_y,
             size: Resolution {
@@ -1162,6 +1421,14 @@ impl<'a> Surface<'a> {
         let c = &self.target.d.c;
         let source = NamedPixmap::current(c, self.target.id)?;
         let geometry = c.get_geometry(source.id)?.reply()?;
+        // NameWindowPixmap and GetGeometry are round trips. If destruction
+        // preceded this name (even after the previous loop's poll), the
+        // subscribed DestroyNotify is now observable. Do not read pixels
+        // from a re-used XID; if destroyed afterward, this named pixmap still
+        // references only the original client's storage.
+        if !self.target.events()? {
+            return Err("La ventana original se cerró durante la captura.".into());
+        }
         if (geometry.width, geometry.height) != (size.width, size.height)
             || !matches!(geometry.depth, 24 | 32)
         {
@@ -1267,7 +1534,7 @@ impl<'a> Surface<'a> {
         panel: Option<&hud::Panel>,
         diag: Option<&mut Diagnostics>,
     ) -> Result<bool> {
-        self.show_pixels(frame, rgb, panel, diag, None)
+        self.show_pixels(frame, rgb, panel, diag, false, None)
     }
     fn show_pixels(
         &mut self,
@@ -1275,9 +1542,15 @@ impl<'a> Surface<'a> {
         rgb: &[u8],
         panel: Option<&hud::Panel>,
         mut diag: Option<&mut Diagnostics>,
-        spatial_deadline: Option<Instant>,
+        prescaled: bool,
+        copy_deadline: Option<Instant>,
     ) -> Result<bool> {
-        let within_deadline = || spatial_deadline.is_none_or(|d| Instant::now() < d);
+        let within_deadline = || copy_deadline.is_none_or(|d| Instant::now() < d);
+        // Generated output cannot become the initial visible frame.
+        // Spatial's already verified source remains the sole exception.
+        if copy_deadline.is_some() && !prescaled && !self.mapped {
+            return Ok(false);
+        }
         let c = &self.target.d.c;
         let size = self.rect.size;
         if self.watch_tripped()
@@ -1290,7 +1563,7 @@ impl<'a> Surface<'a> {
         let scale_started = diag.as_ref().and_then(|d| d.begin());
         self.hud_cache.commit(false);
         if !within_deadline() { return Ok(false); }
-        if spatial_deadline.is_some() {
+        if prescaled {
             if rgb.len() != size.pixels() * 3 || self.upload.len() != size.pixels() * 4 {
                 return Err("Tamaño RGB de escalado incorrecto".into());
             }
@@ -1348,7 +1621,7 @@ impl<'a> Surface<'a> {
             // freshly re-read and matched the source sequence. Initialization
             // may have taken >200ms. Ongoing duplicate reads never touch the
             // pulse; a frozen/static stream still reveals the source at 200ms.
-            if spatial_deadline.is_some() { watch.touch(); }
+            if prescaled { watch.touch(); }
             watch.arm(frame);
             if !within_deadline() || !watch.allows(frame, Instant::now()) {
                 return Ok(false);
@@ -1371,6 +1644,15 @@ impl<'a> Surface<'a> {
             size.height,
         )?
         .check()?;
+        // A checked X copy is not a physical presentation. Revalidate timed
+        // output before credit, including window identity and time consumed by
+        // the additional roundtrip. The caller hides late/invalid overlays.
+        if copy_deadline.is_some() && (!self.target.events()?
+            || self.target.invalidated.get()
+            || self.target.rect(Some(self.window))? != Some(self.rect))
+        {
+            return Ok(false);
+        }
         if !within_deadline() || !watch.allows(frame, Instant::now()) {
             return Ok(false);
         }
@@ -1434,17 +1716,35 @@ impl Target {
 
     // Focus may change between deadline selection and worker startup.
     // Keep the selected XID and validate it before opening any GPU resources.
-    #[cfg(feature = "large-output-experimental")]
-    fn wait_for_optical_target(
+    fn wait_for_target(
         &self,
         stop: &AtomicBool,
         stats: &Mutex<Stats>,
         plan: Plan,
     ) -> Result<bool> {
+        let mut last_wait = None;
+        let mut last_log = Instant::now();
         while !stop.load(Relaxed) && self.events()? {
-            if let Some(rect) = self.rect(None)? {
-                self.validate_geometry(rect, plan, false)?;
-                return Ok(!stop.load(Relaxed));
+            match self.checked_rect(None)? {
+                Ok(rect) => {
+                    eprintln!("FROST_LIFECYCLE event=target_ready dimensions={} resumed={}", rect.size, last_wait.is_some());
+                    #[cfg(feature = "large-output-experimental")]
+                    self.validate_geometry(rect, plan, false)?;
+                    #[cfg(not(feature = "large-output-experimental"))]
+                    plan.resolve_window(rect.size)?;
+                    return Ok(!stop.load(Relaxed));
+                }
+                Err(reason) if reason.may_wait() => {
+                    if last_wait.is_none() || (last_wait != Some(reason) && last_log.elapsed() >= Duration::from_secs(1)) {
+                        eprintln!("FROST_LIFECYCLE event=target_wait reason={reason:?}");
+                        last_wait = Some(reason);
+                        last_log = Instant::now();
+                    }
+                }
+                Err(reason) => {
+                    eprintln!("FROST_LIFECYCLE event=target_refused reason={reason:?}");
+                    return Err(reason.detail().into());
+                },
             }
             stats.lock().unwrap().health = CaptureHealth::HiddenTarget;
             thread::sleep(Duration::from_millis(25));
@@ -1465,18 +1765,17 @@ impl Target {
     pub fn run_on(mut self, stop: &Arc<AtomicBool>, stats: &Arc<Mutex<Stats>>,
         hud: &hud::Overlay, plan: Plan, fg: bool, pin: Option<DeviceKey>) -> std::result::Result<(), String> {
         self.pin = pin;
+        if (fg || self.explicit) && !self
+            .wait_for_target(stop, stats, plan)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
         #[cfg(feature = "gpu-scaling-experimental")]
         if fg && spatial_gate().busy() {
             return self.play(stop, stats, hud, plan, false, None, None,
                 Some("Trabajador de escalado GPU aún retirándose"))
                 .map_err(|e| e.to_string());
-        }
-        #[cfg(feature = "large-output-experimental")]
-        if fg && !self
-            .wait_for_optical_target(stop, stats, plan)
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(());
         }
         let result = if fg {
             #[cfg(test)]
@@ -1513,29 +1812,52 @@ impl Target {
         if options.mode == GenerationMode::Off {
             return self.run_on(stop, stats, hud, plan, false, pin);
         }
+        if !self
+            .wait_for_target(stop, stats, plan)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
         #[cfg(feature = "gpu-scaling-experimental")]
         if spatial_gate().busy() {
             return self.play(stop, stats, hud, plan, false, None, None,
                 Some("Trabajador de escalado GPU aún retirándose"))
                 .map_err(|e| e.to_string());
         }
-        #[cfg(feature = "large-output-experimental")]
-        if !self
-            .wait_for_optical_target(stop, stats, plan)
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(());
-        }
         #[cfg(feature = "async-x2-experimental")]
         if async_x2::requested() && options.mode == GenerationMode::X2
             && options.policy == GenerationPolicy::MaximizeCopies
         {
-            // Validate the selected geometry before creating any GPU owner.
-            let Some(rect) = self.rect(None).map_err(|e| e.to_string())? else {
-                return Ok(());
+            loop {
+            // Validate the SAME bound target before creating any GPU owner.
+            // The previous worker must already have been dropped here.
+            let rect = loop {
+                if stop.load(Relaxed) || !self.events().map_err(|e| e.to_string())? {
+                    return Ok(());
+                }
+                match self.checked_rect(None).map_err(|e| e.to_string())? {
+                    Ok(rect) => break rect,
+                    Err(reason) if reason.may_wait() => {}
+                    Err(reason) => return Err(reason.detail()),
+                }
+                stats.lock().unwrap().health = CaptureHealth::HiddenTarget;
+                thread::sleep(Duration::from_millis(25));
             };
-            let resolved = plan.resolve_window(rect.size).map_err(|e| e.to_string())?;
+            // The second focus wait can outlive a monitor or memory
+            // change. Recheck the current rect and transport budget before
+            // creating/allocating the async GPU worker.
+            let requested = plan.resolve_window(rect.size)?;
+            if native_flow_unavailable(plan, requested) {
+                return self.keep_native_visible(stop, stats, NATIVE_FLOW_UNAVAILABLE)
+                    .map_err(|e| e.to_string());
+            }
+            let resolved = self.validate_geometry(rect, plan, false).map_err(|e| e.to_string())?;
+            if stop.load(Relaxed) {
+                return Ok(());
+            }
+            eprintln!("FROST_LIFECYCLE event=route route=async_x2 source={} processing={} output={}", rect.size, resolved.input, resolved.output);
             if resolved.input.width > 1280 || resolved.input.height > 720 {
+                eprintln!("FROST_LIFECYCLE event=fg_refused reason=async_geometry_limit limit=1280x720 processing={}", resolved.input);
                 return self.play(stop, stats, hud, plan, false, None, None,
                     Some("FG asíncrona requiere procesamiento de hasta 1280×720"))
                     .map_err(|e| e.to_string());
@@ -1564,9 +1886,16 @@ impl Target {
                 }
             }
             drop(worker);
+            if result.as_ref().err().is_some_and(|e| e.downcast_ref::<AsyncSurfacePaused>().is_some()) {
+                eprintln!("FROST_LIFECYCLE event=paused route=async_x2 old_worker_joined=true same_target=true");
+                // No capture/FG while unfocused; reacquire only the existing
+                // target after full teardown, then start a fresh admission epoch.
+                continue;
+            }
             return finish_open(true, result, |reason|
                 self.play(stop, stats, hud, plan, false, None, None, Some(reason)))
                 .map_err(|e| e.to_string());
+            }
         }
         if options.mode == GenerationMode::X2 && options.policy == GenerationPolicy::MaximizeCopies
         {
@@ -1631,6 +1960,9 @@ impl Target {
                 continue;
             };
             self.invalidated.set(false);
+            if native_flow_unavailable(plan, plan.resolve_window(rect.size)?) {
+                return Err(native_flow_error());
+            }
             let (resolved, queue_budget) = self.cadence_memory(rect, plan, options)?;
             #[cfg(feature = "large-output-experimental")]
             match &mut backend {
@@ -1708,6 +2040,27 @@ impl Target {
                 stats.processed_copy_fps = None;
             }
             let epoch = Instant::now();
+            // Pilot only. Keep the existing capture path when not opted in or
+            // when the selected target exceeds our explicitly bounded poll cap.
+            let governor_requested = async_mode
+                && std::env::var("FROST_CAPTURE_GOVERNOR").as_deref() == Ok("1");
+            if governor_requested && options.refresh_hz > 120 {
+                return Err(retire_fg_failure(
+                    Box::new(FgFallback {
+                        label: "FG retirada: piloto de captura limitado a 120 Hz de objetivo",
+                        detail: "No se reduce silenciosamente una tasa de salida superior".into(),
+                    }),
+                    || view.hide_for_fallback(),
+                ));
+            }
+            // Probe up to 240 polls/s even at a 60 Hz output target: the
+            // source capture can be faster than the target. No native FPS claim.
+            let mut governor = governor_requested.then(|| capture_governor::CaptureGovernor::new(0, 120));
+            let mut pressure_since: Option<Duration> = None;
+            let ns = |t: Duration| u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
+            if governor.is_some() {
+                eprintln!("FROST_CAPTURE_GOVERNOR pilot: up to 240 polls/s, target <=120Hz");
+            }
             let mut tracker = Tracker::default();
             let mut seen_drops = (0, 0);
             let real_before = stats.dropped_originals;
@@ -1721,18 +2074,49 @@ impl Target {
                 && !view.watch_tripped()
                 && self.rect(Some(view.window))? == Some(rect)
             {
-                let sample_started = Instant::now();
-                let changed = view.read_changed(
-                    cadence.frames.back().map(|(_, last)| last.as_ref()),
-                    &mut scratch,
-                    Some(&mut diag),
-                )?;
-                pacer.sampled(sample_started.elapsed());
+                let before_poll = epoch.elapsed();
+                let output_due = cadence.next_due().is_some_and(|due| due <= before_poll);
+                let attempted = governor.as_mut().is_none_or(|g|
+                    g.begin_if_output_not_due(ns(before_poll), output_due));
+                let changed = if attempted {
+                    let sample_started = Instant::now();
+                    let changed = view.read_changed(
+                        cadence.frames.back().map(|(_, last)| last.as_ref()),
+                        &mut scratch,
+                        Some(&mut diag),
+                    )?;
+                    pacer.sampled(sample_started.elapsed());
+                    let at = epoch.elapsed();
+                    stats.capture_samples += 1;
+                    if !changed {
+                        stats.duplicate_samples += 1;
+                    }
+                    if let Some(g) = governor.as_mut() {
+                        g.finish(ns(at), changed.then(|| ns(at)));
+                        // Initial probe costs are not a failure. Only sustained
+                        // measured pressure after warmup retires the pilot.
+                        if at >= Duration::from_secs(1)
+                            && g.pressure() == capture_governor::Pressure::CaptureOverBudget
+                        {
+                            let since = *pressure_since.get_or_insert(at);
+                            if at.saturating_sub(since) >= Duration::from_millis(500) {
+                                return Err(retire_fg_failure(
+                                    Box::new(FgFallback {
+                                        label: "FG retirada: captura fuera de presupuesto",
+                                        detail: "El piloto no puede mantener el sondeo sin sobrecarga".into(),
+                                    }),
+                                    || view.hide_for_fallback(),
+                                ));
+                            }
+                        } else {
+                            pressure_since = None;
+                        }
+                    }
+                    changed
+                } else {
+                    false // not a capture, not a duplicate, no freshness credit
+                };
                 let at = epoch.elapsed();
-                stats.capture_samples += 1;
-                if !changed {
-                    stats.duplicate_samples += 1;
-                }
                 if !view.observe_source(changed)? {
                     if view.watch_tripped() {
                         break 'surface;
@@ -1746,6 +2130,7 @@ impl Target {
                                 "FG asíncrona retirada al interrumpirse la captura");
                         }
                     }
+                    native_retirement(plan, stats.generation_fallback, || view.hide_for_fallback())?;
                     cadence.planner.pause();
                     cadence.intermediate.clear();
                     if changed {
@@ -1909,6 +2294,7 @@ impl Target {
                             &mut stats, &mut diag, epoch.elapsed());
                     }
                 }
+                native_retirement(plan, stats.generation_fallback, || view.hide_for_fallback())?;
                 let panel = hud.lock().unwrap().clone();
                 let changed = match (&last_panel, &panel) {
                     (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
@@ -1921,6 +2307,8 @@ impl Target {
                 let mut due = cadence.next_frame(now);
                 #[allow(unused_mut)]
                 let mut guarded_drop = false;
+                #[allow(unused_mut)]
+                let mut generated_deadline: Option<Instant> = None;
                 #[cfg(feature = "async-x2-experimental")]
                 if async_mode {
                     if let Some(frame) = due.as_ref().filter(|f| f.slot.kind == Kind::Generated) {
@@ -1928,10 +2316,13 @@ impl Target {
                         // check; a full RGB comparison can itself consume
                         // a meaningful part of a low-resource copy budget.
                         let repeated = displayed.as_deref() == Some(frame.pixels.as_ref());
-                        if repeated || !async_x2::permit_output(
-                            &cadence, frame.slot, internal, surface_epoch, epoch, options,
-                            &pacer, stop.load(Relaxed) || self.invalidated.get() || view.watch_tripped(),
-                        ) {
+                        if !repeated {
+                            generated_deadline = async_x2::output_deadline(
+                                &cadence, frame.slot, internal, surface_epoch, epoch, options,
+                                &pacer, stop.load(Relaxed) || self.invalidated.get() || view.watch_tripped(),
+                            );
+                        }
+                        if generated_deadline.is_none() {
                             cadence.extra_generated += 1;
                             note_skip_reason(&mut stats, if repeated {
                                 gpu::SkipReason::Repeated
@@ -1951,11 +2342,13 @@ impl Target {
                     let id = frame.id;
                     let copied = Instant::now();
                     if stop.load(Relaxed)
-                        || !view.show_measured(
+                        || !view.show_pixels(
                             epoch + source_at,
                             &pixels,
                             panel.as_deref(),
                             Some(&mut diag),
+                            false,
+                            generated_deadline,
                         )?
                     {
                         if async_mode {
@@ -1963,6 +2356,17 @@ impl Target {
                                 Kind::Real => cadence.extra_real += 1,
                                 Kind::Generated => cadence.extra_generated += 1,
                             }
+                        }
+                        if generated_deadline.is_some() && !stop.load(Relaxed) {
+                            // Even if the server copied some pixels before expiry,
+                            // never count the frame and do not leave it covering the game.
+                            return Err(retire_fg_failure(
+                                Box::new(FgFallback {
+                                    label: "FG retirada: copia generada fuera de plazo o no válida",
+                                    detail: "No se acredita una copia tardía como mejora".into(),
+                                }),
+                                || view.hide_for_fallback(),
+                            ));
                         }
                         break 'surface;
                     }
@@ -1988,6 +2392,12 @@ impl Target {
                         }
                     }
                     stats.presented += 1;
+                    if stats.presented == 1 {
+                        eprintln!("FROST_LIFECYCLE event=first_checked_copy route=cadenced hud={} physical=false", panel.is_some());
+                    }
+                    if kind == Kind::Generated && stats.generated == 1 {
+                        eprintln!("FROST_LIFECYCLE event=first_generated_copy route=cadenced physical=false");
+                    }
                     stats.output = Some(rect.size);
                     stats.processing = Some(internal);
                     stats.capture_size = Some(rect.size);
@@ -2074,6 +2484,7 @@ impl Target {
                         }
                     }
                 }
+                native_retirement(plan, stats.generation_fallback, || view.hide_for_fallback())?;
                 #[cfg(feature = "async-x2-experimental")]
                 if let CadenceBackend::Asynchronous(worker) = &backend {
                     stats.fg_device = worker.opened_key();
@@ -2086,6 +2497,9 @@ impl Target {
                 let sleep = cadence.next_due().map_or(Duration::from_millis(2), |when| {
                     when.saturating_sub(epoch.elapsed())
                         .min(Duration::from_millis(2))
+                });
+                let sleep = governor.as_ref().map_or(sleep, |g| {
+                    sleep.min(Duration::from_nanos(g.next_due()).saturating_sub(epoch.elapsed()))
                 });
                 if !sleep.is_zero() {
                     thread::sleep(sleep);
@@ -2122,13 +2536,27 @@ impl Target {
             tracker.backlog(now, 0);
             stats.rolling = tracker.sample(now, true);
             stats.diagnostics = diag.sample(&stats, true);
-            // Pilot deliberately uses just one surface epoch. No new
-            // capture/scaler payload while old GPU resources may remain.
+            // One surface per worker. The caller must fully join the old
+            // GPU owner before re-entering the same bound target.
             if async_mode {
-                // Publish termination before Worker::Drop can wait for GPU
-                // reclamation. Preserve cumulative counters and final log.
                 clear_async_live_state(&mut stats);
                 *shared.lock().unwrap() = stats;
+                #[cfg(feature = "async-x2-experimental")]
+                {
+                    if stop.load(Relaxed) { return Ok(()); }
+                    let alive = self.events()?;
+                    if !alive { return Ok(()); }
+                    if async_transition(false, alive, self.invalidated.get(), self.rect(None)? == Some(rect)) {
+                        return Err(Box::new(AsyncSurfacePaused));
+                    }
+                    // A watchdog or failed presentation is not permission to
+                    // spin up another blind trial while the same surface is stale.
+                    return Err(Box::new(FgFallback {
+                        label: "FG pausada por captura inestable; se conserva el juego original",
+                        detail: "La capa asíncrona se retiró sin cambio de foco o geometría".into(),
+                    }));
+                }
+                #[cfg(not(feature = "async-x2-experimental"))]
                 return Ok(());
             }
             *shared.lock().unwrap() = stats;
@@ -2166,6 +2594,9 @@ impl Target {
         if !self.events()? {
             return Ok(());
         }
+        if plan.effective_filter() == crate::scale::Filter::Native && !fg {
+            return self.keep_native_visible(stop, shared, fallback.unwrap_or(NATIVE_NO_PROCESSING));
+        }
         self.redirect_once()?;
         let mut stats = Stats { requested_gpu: self.pin,
             fg_device: device.as_deref().map(|g| g.adapter().key),
@@ -2194,6 +2625,9 @@ impl Target {
                 continue;
             };
             self.invalidated.set(false);
+            if native_flow_unavailable(plan, plan.resolve_window(rect.size)?) {
+                return Err(native_flow_error());
+            }
             #[cfg(feature = "large-output-experimental")]
             let resolved = self.validate_geometry(rect, plan, false)?;
             #[cfg(not(feature = "large-output-experimental"))]
@@ -2337,7 +2771,7 @@ impl Target {
                             if !can_copy(out.stamp, surface_epoch, stats.captured, copied, tail)
                                 || stop.load(Relaxed)
                                 || !view.show_pixels(out.stamp.verified, &out.pixels,
-                                    panel.as_deref(), Some(&mut diag), Some(out.stamp.deadline))?
+                                    panel.as_deref(), Some(&mut diag), true, Some(out.stamp.deadline))?
                             {
                                 // Reject a superseded source or deadline miss even if
                                 // an upload/map had already started. Do not count it.
@@ -2505,6 +2939,9 @@ impl Target {
                                     &mut b.policy,
                                 )?;
                                 let report = b.policy.report();
+                                if matches!(report.reason, Some(gpu::SkipReason::NoNetGain | gpu::SkipReason::LatencyBudget)) {
+                                    native_retirement(plan, Some("FG retirada: ganancia o latencia insuficiente"), || view.hide_for_fallback())?;
+                                }
                                 diag.busy(report.busy_percent);
                                 b.report(epoch.elapsed(), report);
                                 stats.budget_report = Some(report);
@@ -2615,6 +3052,9 @@ impl Target {
                 stats.health = view.health;
                 stats.presented += 1;
                 stats.source += 1;
+                if stats.source == 1 {
+                    eprintln!("FROST_LIFECYCLE event=first_checked_copy route=legacy hud={} physical=false", panel.is_some());
+                }
                 tracker.copy_original(epoch.elapsed(), source_at);
                 let delay = at.elapsed().as_secs_f64() * 1000.;
                 stats.latency_total_ms += delay;
@@ -3817,7 +4257,9 @@ mod tests {
                 crate::live::Input::Window(Box::new(target)),
                 false,
                 false,
-                Plan::native(Resolution::SD),
+                // This fixture tests an explicitly requested scaling layer,
+                // not Native + FG Off (which now leaves the game untouched).
+                Plan::window_processing(crate::scale::ProcessingSize::Percent(50), crate::scale::Filter::Bilinear),
             );
             let t = Instant::now();
             while session.stats().source < 8 && t.elapsed() < Duration::from_secs(3) {
@@ -4139,6 +4581,217 @@ mod tests {
         assert!(session.finish().unwrap_err().contains("Scale2x"));
         assert!(layer(&d, id).is_none());
         d.c.destroy_window(id).unwrap().check().unwrap();
+    }
+
+    #[test]
+    fn startup_visibility_waits_only_for_transient_reasons() {
+        for reason in [NotVisible::ActiveClient, NotVisible::InputFocus,
+            NotVisible::Hidden, NotVisible::Covered] {
+            assert!(reason.may_wait());
+        }
+        for reason in [NotVisible::TooSmall(Resolution { width: 100, height: 50 }),
+            NotVisible::NonRectangular, NotVisible::OtherScreen, NotVisible::UnmanagedFrame] {
+            assert!(!reason.may_wait());
+        }
+    }
+
+    #[test]
+    fn client_geometry_errors_are_actual_and_distinct() {
+        let hd = Resolution { width: 1920, height: 1080 };
+        assert!(validate_client_geometry(8, 8, 0, 24, hd).is_ok());
+        assert!(validate_client_geometry(8, 8, 0, 24, Resolution { width: 160, height: 90 }).is_ok());
+        for (width, height) in [(159, 90), (160, 89)] {
+            let size = Resolution { width, height };
+            let error = validate_client_geometry(8, 8, 0, 24, size).unwrap_err().to_string();
+            assert!(error.contains(&size.to_string()) && error.contains("160 × 90"));
+        }
+        let tiny = Resolution { width: 100, height: 50 };
+        let reason = validate_client_geometry(8, 8, 0, 24, tiny).unwrap_err().to_string();
+        assert!(reason.contains("100 × 50") && reason.contains("160 × 90"));
+        let wrong = validate_client_geometry(8, 8, 1, 24, hd).unwrap_err().to_string();
+        assert!(wrong.contains("Formato") && !wrong.contains("mínimo"));
+        for cause in [NotVisible::ActiveClient, NotVisible::InputFocus, NotVisible::Hidden,
+            NotVisible::NonRectangular, NotVisible::OtherScreen,
+            NotVisible::UnmanagedFrame, NotVisible::Covered]
+        {
+            assert!(!cause.detail().contains("mínimo"));
+        }
+    }
+
+    #[test]
+    fn auto_snapshot_rejects_late_roundtrip() {
+        let end = Instant::now();
+        assert!(check_snapshot_time(Some(end), end).is_ok());
+        assert!(check_snapshot_time(Some(end), end + Duration::from_millis(50)).is_ok());
+        assert!(check_snapshot_time(Some(end), end + Duration::from_millis(51)).is_err());
+        assert!(check_snapshot_time(None, end + Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    #[ignore = "solo KWin virtual privado"]
+    fn virtual_window_selection() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        let d = Display::connect().unwrap();
+        let a = create(&d, "FrostTestExplicitWindowA");
+        d.c.change_property8(PropMode::REPLACE, a, AtomEnum::WM_CLASS, AtomEnum::STRING,
+            b"fixture\0FrostExactA\0").unwrap().check().unwrap();
+        let b = create(&d, "FrostTestExplicitWindowB");
+        d.c.change_property32(PropMode::REPLACE, b, d.a._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM, &[d.a._NET_WM_WINDOW_TYPE_NORMAL]).unwrap().check().unwrap();
+        // A genuine NORMAL client may request omission from the pager.
+        // Request the WM state through EWMH, rather than forging the
+        // WM-owned property, and wait for the real acknowledgement.
+        let skip_pager = ClientMessageEvent::new(32, b, d.a._NET_WM_STATE,
+            [1, d.a._NET_WM_STATE_SKIP_PAGER, 0, 1, 0]);
+        d.c.send_event(false, d.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+            skip_pager).unwrap().check().unwrap();
+        let start = Instant::now();
+        loop {
+            let state = d.c.get_property(false, b, d.a._NET_WM_STATE, AtomEnum::ATOM, 0, 128)
+                .unwrap().reply().unwrap();
+            if state.value32().is_some_and(|mut values|
+                values.any(|v| v == d.a._NET_WM_STATE_SKIP_PAGER)) { break; }
+            assert!(start.elapsed() < Duration::from_secs(2), "private WM did not acknowledge B skip-pager");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let kind = d.c.get_property(false, b, d.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 0, 32)
+            .unwrap().reply().unwrap();
+        assert_eq!(kind.value32().and_then(|mut values| values.next()),
+            Some(d.a._NET_WM_WINDOW_TYPE_NORMAL));
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, b);
+        // Minimize the first client through the private WM, rather than
+        // forcibly unmapping a managed window and causing withdrawal.
+        let change_state = d.c.intern_atom(false, b"WM_CHANGE_STATE").unwrap().reply().unwrap().atom;
+        let hidden = d.c.intern_atom(false, b"_NET_WM_STATE_HIDDEN").unwrap().reply().unwrap().atom;
+        let iconify = ClientMessageEvent::new(32, a, change_state, [3,0,0,0,0]);
+        d.c.send_event(false, d.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT, iconify)
+            .unwrap().check().unwrap();
+        let start = Instant::now();
+        loop {
+            let state = d.c.get_property(false, a, d.a._NET_WM_STATE, AtomEnum::ATOM, 0, 128)
+                .unwrap().reply().unwrap();
+            if state.value32().is_some_and(|mut values| values.any(|v| v == hidden)) { break; }
+            assert!(start.elapsed() < Duration::from_secs(2), "private WM did not minimize A");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pick = |entries: Vec<WindowEntry>, title: &str| entries.into_iter()
+            .find(|e| e.label.starts_with(title)).expect("client in inventory");
+        let listed = list_windows().unwrap();
+        let entry = pick(listed.clone(), "FrostTestExplicitWindowA");
+        let skip_pager_entry = pick(listed, "FrostTestExplicitWindowB");
+        assert!(Target::selected(Display::connect().unwrap(), skip_pager_entry.identity).is_ok());
+        let refreshed = pick(list_windows().unwrap(), "FrostTestExplicitWindowA");
+        assert_ne!(entry.identity, refreshed.identity, "a different scan has a different lifetime");
+        let token = entry.identity.clone();
+        let old = token.clone();
+        let automatic = Deadline::new(Instant::now() + Duration::from_millis(300));
+        let explicit = Deadline::new_with_selected(Instant::now() + Duration::from_millis(300), Some(token));
+        let poll = |deadline: &Deadline| {
+            let begin = Instant::now();
+            loop {
+                if let Some(result) = deadline.poll() { return result.unwrap(); }
+                assert!(begin.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let focused = poll(&automatic);
+        assert_eq!(focused.id, b);
+        let target = poll(&explicit);
+        assert_eq!(target.id, a);
+        assert!(target.rect(None).unwrap().is_none());
+        assert_eq!(target.identity(), Some((None, Some("FrostExactA".into()))));
+        assert!(layer(&d, a).is_none() && layer(&d, b).is_none());
+        // Exactly the chosen old client may acquire focus, even if its title
+        // changed. A title never serves as identity evidence.
+        d.c.change_property8(PropMode::REPLACE, a, AtomEnum::WM_NAME, AtomEnum::STRING,
+            b"New title, same client").unwrap().check().unwrap();
+        // Restore only the selected A in this private virtual session.
+        let activate = ClientMessageEvent::new(32, a, d.a._NET_ACTIVE_WINDOW, [2,0,0,0,0]);
+        d.c.send_event(false, d.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT, activate)
+            .unwrap().check().unwrap();
+        let start = Instant::now();
+        while target.rect(None).unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3), "chosen client never focused");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rect = target.rect(None).unwrap().unwrap();
+        assert_eq!(rect.size, Resolution { width: 400, height: 200 });
+        assert!(Target::selected(Display::connect().unwrap(), old.clone()).is_ok());
+        // Same live Target is retained across an Alt+Tab to B and back to A.
+        for (next, should_show) in [(b, false), (a, true)] {
+            let activate = ClientMessageEvent::new(32, next, d.a._NET_ACTIVE_WINDOW, [2,0,0,0,0]);
+            d.c.send_event(false, d.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                activate).unwrap().check().unwrap();
+            let start = Instant::now();
+            loop {
+                assert!(target.events().unwrap());
+                if target.rect(None).unwrap().is_some() == should_show { break; }
+                assert!(start.elapsed() < Duration::from_secs(3), "focus transition incomplete");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(target.id, a);
+            assert_eq!(target.selection.as_ref(), Some(&old));
+            assert!(layer(&d, b).is_none());
+        }
+        // An unfocused popup overlaps the accurately sized client. Its
+        // startup rejection must be occlusion, never a false size minimum.
+        let popup = d.c.generate_id().unwrap();
+        d.c.create_window(24, popup, d.root, rect.x + 10, rect.y + 10, 50, 50, 0,
+            WindowClass::INPUT_OUTPUT, d.c.setup().roots[d.screen].root_visual,
+            &CreateWindowAux::new().override_redirect(1)).unwrap().check().unwrap();
+        d.c.map_window(popup).unwrap().check().unwrap();
+        let start = Instant::now();
+        loop {
+            if target.checked_rect(None).unwrap() == Err(NotVisible::Covered) { break; }
+            assert!(start.elapsed() < Duration::from_secs(2), "private popup never covered target");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(d.c.get_input_focus().unwrap().reply().unwrap().focus, a);
+        assert!(!NotVisible::Covered.detail().contains("mínimo"));
+        d.c.destroy_window(popup).unwrap().check().unwrap();
+        let auto_armed = AutoSnapshot::arm(Display::connect().unwrap()).unwrap();
+        assert!(auto_armed.watched.contains(&a));
+        // Destroy old candidate then reuse the exact XID from its owning
+        // connection (legal after DestroyWindow), with identical advisory
+        // class and title. The original observation must reject it.
+        d.c.destroy_window(a).unwrap().check().unwrap();
+        d.c.create_window(24, a, d.root, 50, 50, 400, 200, 0, WindowClass::INPUT_OUTPUT,
+            d.c.setup().roots[d.screen].root_visual, &CreateWindowAux::new()
+                .background_pixel(0x123456)).unwrap().check().unwrap();
+        d.c.change_property8(PropMode::REPLACE, a, AtomEnum::WM_NAME,
+            AtomEnum::STRING, b"FrostTestExplicitWindowA").unwrap().check().unwrap();
+        d.c.change_property8(PropMode::REPLACE, a, AtomEnum::WM_CLASS,
+            AtomEnum::STRING, b"fixture\0FrostExactA\0").unwrap().check().unwrap();
+        d.c.map_window(a).unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(250));
+        let stale = match Target::selected(Display::connect().unwrap(), old) {
+            Ok(_) => panic!("a reused XID inherited a destroyed identity"),
+            Err(reason) => reason.to_string(),
+        };
+        assert!(stale.contains("cerró") || stale.contains("identidad"), "{stale}");
+        // The replacement is genuinely active, with the same XID. Even in
+        // auto mode the prearmed connection must remember destruction.
+        let activate = ClientMessageEvent::new(32, a, d.a._NET_ACTIVE_WINDOW, [2,0,0,0,0]);
+        d.c.send_event(false, d.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+            activate).unwrap().check().unwrap();
+        let start = Instant::now();
+        while d.windows(d.a._NET_ACTIVE_WINDOW).unwrap() != [a] {
+            assert!(start.elapsed() < Duration::from_secs(3), "private replacement never active");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let auto_stale = match auto_armed.finish(None) {
+            Ok(_) => panic!("automatic snapshot inherited a destroyed identity"),
+            Err(reason) => reason.to_string(),
+        };
+        assert!(auto_stale.contains("cerró"), "{auto_stale}");
+        assert!(layer(&d, a).is_none());
+        let fresh = pick(list_windows().unwrap(), "FrostTestExplicitWindowA");
+        assert!(Target::selected(Display::connect().unwrap(), fresh.identity).is_ok());
+        d.c.destroy_window(a).unwrap().check().unwrap();
+        d.c.destroy_window(b).unwrap().check().unwrap();
     }
 
     #[test]
@@ -4870,6 +5523,110 @@ mod tests {
             Plan::native(Resolution::SD)
         )
         .is_err());
+    }
+
+    // Positive end-to-end gate: a real private KWin/XWayland server, a
+    // known-capable explicit device and actual changing source are required.
+    // Any fallback, missing visible layer/HUD, or zero distinct generated
+    // frames fails this fixture; tests above are not substitutes.
+    #[cfg(feature = "async-x2-experimental")]
+    #[test]
+    #[ignore = "private KWin only; explicit idle Vulkan adapter and FROST_ASYNC_X2=1"]
+    fn virtual_explicit_async_hud_focus_resume() {
+        let home = std::env::var("HOME").unwrap();
+        assert!(home.starts_with("/tmp/frost-kwin."));
+        assert_eq!(std::env::var("XDG_RUNTIME_DIR").unwrap(), home);
+        assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("FROST_OVERLAY_VK").as_deref(), Ok("1"));
+        assert!(async_x2::requested());
+        let pin = async_x2::pinned_key(None).expect("explicit known capable device UUID+driver");
+        let d = Display::connect().unwrap();
+        let id = create(&d, "FrostTestAsyncSelected");
+        let other = create(&d, "FrostTestAsyncOther");
+        let entry = list_windows().unwrap().into_iter().find(|e| e.label.starts_with("FrostTestAsyncSelected")).unwrap();
+        let token = entry.identity;
+        let deadline = Deadline::new_with_selected(Instant::now() + Duration::from_millis(100), Some(token.clone()));
+        let start = Instant::now();
+        let target = loop {
+            if let Some(result) = deadline.poll() { break result.unwrap(); }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(target.id, id);
+        let activate = |window| {
+            let event = ClientMessageEvent::new(32, window, d.a._NET_ACTIVE_WINDOW, [2,0,0,0,0]);
+            d.c.send_event(false, d.root, EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                event).unwrap().check().unwrap();
+        };
+        activate(id);
+        let size = Resolution { width:400, height:200 };
+        let mut options = GenerationOptions::new(GenerationMode::X2, 60);
+        options.policy = GenerationPolicy::MaximizeCopies;
+        let mut session = crate::Live::start_with_on(crate::live::Input::Window(Box::new(target)), options,
+            false, Plan::native(size), Some(pin)).unwrap();
+        let mut app = App::new();
+        app.update(Message::Hud(true));
+        let panel = app.panel(size, true).expect("enabled HUD");
+        *session.overlay.lock().unwrap() = Some(panel);
+        let pix = d.c.generate_id().unwrap();
+        let gc = d.c.generate_id().unwrap();
+        d.c.create_pixmap(24, pix, id, size.width, size.height).unwrap().check().unwrap();
+        d.c.create_gc(gc, pix, &CreateGCAux::new()).unwrap().check().unwrap();
+        let paint = |i: u32| {
+            for (color, x, y, width, height) in [(0x123456,0,0,400,200), (0xabcdef,(i%100) as i16,120,100,60)] {
+                d.c.change_gc(gc,&ChangeGCAux::new().foreground(color)).unwrap();
+                d.c.poly_fill_rectangle(pix,gc,&[Rectangle{x,y,width,height}]).unwrap();
+            }
+            d.c.copy_area(pix,id,gc,0,0,0,0,size.width,size.height).unwrap().check().unwrap();
+        };
+        for phase in 0..2 {
+            let begin = Instant::now();
+            let mut observed = false;
+            for i in 0..600 {
+                let due = begin + Duration::from_secs_f64(i as f64/30.);
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                paint(i);
+                assert!(!session.finished(), "session ended at phase {phase}: {:?}", session.stats());
+                let stats = session.stats();
+                if stats.generated > 10 && stats.distinct > 5 && stats.source > 10 {
+                    let surface = layer(&d,id).expect("actual overlay");
+                    assert_eq!(geometry(&d,surface),geometry(&d,id));
+                    let pixel = |drawable| d.c.get_image(ImageFormat::Z_PIXMAP, drawable, 24,12,1,1,u32::MAX)
+                        .unwrap().reply().unwrap().data[..3].to_vec();
+                    assert_eq!(pixel(id), [0x56,0x34,0x12]);
+                    assert_ne!(pixel(surface), pixel(id), "HUD pixel must differ at configured top-left padding");
+                    assert!(layer(&d,other).is_none());
+                    observed = true;
+                    break;
+                }
+            }
+            assert!(observed, "no distinct generated frames / visible HUD: {:?}",session.stats());
+            if phase == 0 {
+                activate(other);
+                let start = Instant::now();
+                while layer(&d,id).is_some() {
+                    assert!(!session.finished(), "Alt+Tab stopped session");
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!session.finished() && layer(&d,other).is_none());
+                assert!(token.matches(&d));
+                activate(id);
+                // Fresh worker admission epoch must resume automatically.
+                let start = Instant::now();
+                while session.stats().generated != 0 {
+                    assert!(!session.finished());
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    paint(0);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        session.finish().unwrap();
+        assert!(layer(&d,id).is_none() && layer(&d,other).is_none());
+        d.c.free_pixmap(pix).unwrap().check().unwrap();
+        d.c.destroy_window(id).unwrap().check().unwrap();
+        d.c.destroy_window(other).unwrap().check().unwrap();
     }
 
     #[test]

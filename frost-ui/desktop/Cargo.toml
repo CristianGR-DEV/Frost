@@ -11,6 +11,8 @@ publish = false
 large-output-experimental = ["dep:frost-vulkan-interop", "x11rb/randr"]
 async-x2-experimental = ["large-output-experimental"]
 shm-capture-experimental = ["dep:rustix", "x11rb/shm"]
+native-flow-capture-experimental = []
+native-pair-worker-experimental = ["native-flow-capture-experimental", "frost-vulkan-demo/native-pair-experimental"]
 
 gpu-scaling-experimental = ["large-output-experimental", "dep:frost-vulkan-scale"]
 
@@ -26,7 +28,7 @@ rustix = { version = "1", optional = true, default-features = false, features = 
 frost-ui = { path = ".." }
 frost-telemetry = { path = "../../frost-telemetry" }
 frost-frame-stats = { path = "../../frost-frame-stats" }
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "fira-sans"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "fira-sans", "image-without-codecs"] }
 
 [profile.release]
 opt-level = 2

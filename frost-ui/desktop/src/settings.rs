@@ -14,7 +14,8 @@ use std::{
 
 pub const LIMIT: usize = 64;
 const MAX_BYTES: u64 = 1024 * 1024;
-const VERSION: &str = "frost-profiles-v6";
+const VERSION: &str = "frost-profiles-v7";
+const V6: &str = "frost-profiles-v6";
 const GPU_VERSION: &str = "frost-gpu-v1";
 const V5: &str = "frost-profiles-v5";
 const V4: &str = "frost-profiles-v4";
@@ -121,7 +122,7 @@ fn parse(text: &str) -> Option<(Vec<Profile>, usize, Key)> {
     let mut lines = text.lines();
     let (version, index) = lines.next()?.split_once('\t')?;
     let (key, index) = match version {
-        VERSION | V5 | V4 | V3 => {
+        VERSION | V6 | V5 | V4 | V3 => {
             let (k, i) = index.split_once('\t')?;
             (Key::ALL.into_iter().find(|key| key.to_string() == k)?, i)
         }
@@ -143,7 +144,7 @@ fn parse(text: &str) -> Option<(Vec<Profile>, usize, Key)> {
         p.factor = f.next()?.parse().ok()?;
         p.processing_percent = None;
         let size = f.next()?;
-        let height = if version == VERSION && size.starts_with("pct:") {
+        let height = if matches!(version, VERSION | V6) && size.starts_with("pct:") {
             let (q, h) = size.strip_prefix("pct:")?.split_once(':')?;
             let q = q.parse::<u8>().ok()?;
             if ![50, 67, 75, 85, 100].contains(&q) {
@@ -175,11 +176,11 @@ fn parse(text: &str) -> Option<(Vec<Profile>, usize, Key)> {
                 _ => return None,
             }
         }
-        if matches!(version, VERSION | V5 | V4) {
+        if matches!(version, VERSION | V6 | V5 | V4) {
             p.pace_limit = Rate::from_u16(f.next()?.parse().ok()?)?;
             p.adaptive_target = Rate::from_u16(f.next()?.parse().ok()?)?;
         }
-        if matches!(version, VERSION | V5) {
+        if matches!(version, VERSION | V6 | V5) {
             use crate::hud_layout::{MetricId, MetricMask, Position, Preset};
             p.hud_config.preset = *Preset::ALL.get(f.next()?.parse::<usize>().ok()?)?;
             p.hud_config.position = *Position::ALL.get(f.next()?.parse::<usize>().ok()?)?;
@@ -188,10 +189,13 @@ fn parse(text: &str) -> Option<(Vec<Profile>, usize, Key)> {
             p.hud_config.custom = MetricMask(f.next()?.parse().ok()?);
             if !(65..=200).contains(&p.hud_config.scale_percent)
                 || !(20..=100).contains(&p.hud_config.opacity_percent)
-                || p.hud_config.custom.0 >= (1 << MetricId::ALL.len())
+                || p.hud_config.custom.0 & !(if version == VERSION { MetricMask::VALID_BITS } else { (1 << MetricId::ALL.len()) - 1 }) != 0
                 || p.hud != (p.hud_config.preset != Preset::Off)
             {
                 return None;
+            }
+            if version != VERSION {
+                p.hud_config.custom = p.hud_config.custom.migrate_legacy_custom();
             }
             p.generation_policy = match f.next()? {
                 "0" => crate::live::GenerationPolicy::PreserveSource,
@@ -215,8 +219,9 @@ fn parse(text: &str) -> Option<(Vec<Profile>, usize, Key)> {
                 _ => return None,
             };
         }
-        if !matches!(version, VERSION | V5) && p.hud {
+        if !matches!(version, VERSION | V6 | V5) && p.hud {
             p.hud_config.preset = crate::hud_layout::Preset::Custom;
+            p.hud_config.custom = p.hud_config.custom.migrate_legacy_custom();
             use crate::hud_layout::MetricId::*;
             for (i, id) in [
                 (4, Drops),
@@ -460,7 +465,7 @@ mod tests {
         f.join("\t")
     }
     #[test]
-    fn processing_profile_v5_migration_and_v6_roundtrip() {
+    fn processing_profile_v5_migration_and_v7_roundtrip() {
         let mut a = App::new();
         a.update(Resolution(crate::Resolution::HD));
         let data = serialize(Key::default(), &a.profiles, 0);
@@ -476,6 +481,30 @@ mod tests {
             assert_eq!(p[0].resolution, crate::Resolution::HD);
             assert!(parse(&new.replace(&format!("pct:{percent}:"), "pct:101:")).is_none());
         }
+    }
+    #[test]
+    fn hud_v5_v6_migration_and_v7_exact_selection() {
+        use crate::hud_layout::{MetricId, MetricMask, Preset};
+        let mut a = App::new();
+        a.update(HudPreset(Preset::Custom));
+        a.profiles[0].hud_config.custom = MetricMask(0);
+        a.profiles[0].hud_config.custom.set(MetricId::Ram, true);
+        let fresh = serialize(Key::default(), &a.profiles, 0);
+        let old6 = fresh.replacen(VERSION, V6, 1);
+        let old5 = old6.replacen(V6, V5, 1).replace("pct:50:360", "360");
+        for old in [old6, old5] {
+            let (profiles, _, _) = parse(&old).unwrap();
+            assert!(profiles[0].hud_config.custom.contains(MetricId::Source));
+            assert!(profiles[0].hud_config.custom.contains(MetricId::Ram));
+        }
+        let (profiles, _, _) = parse(&fresh).unwrap();
+        assert!(!profiles[0].hud_config.custom.contains(MetricId::Source));
+        assert!(profiles[0].hud_config.custom.contains(MetricId::Ram));
+        a.update(HudGraphs(true));
+        let with_graphs = serialize(Key::default(), &a.profiles, 0);
+        let (profiles, _, _) = parse(&with_graphs).unwrap();
+        assert!(profiles[0].hud_config.custom.graphs());
+        assert!(parse(&with_graphs.replacen(VERSION, V6, 1)).is_none());
     }
     #[test]
     fn migrate_v1_without_opt_in() {

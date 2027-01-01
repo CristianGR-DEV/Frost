@@ -124,6 +124,45 @@ impl Gpu {
         Ok(released)
     }
 
+    /// Dormant native-pair resource experiment. Borrows this existing worker
+    /// exclusively; never creates another device/queue. This is intentionally
+    /// NOT called by the desktop and does not enable the no-counter pilot.
+    /// Existing 720p guards remain unchanged; a separate validated admission
+    /// policy is required before that route could ever call native generation.
+    /// # Safety
+    /// Caller is the exclusive GPU worker, may not leak the returned owner,
+    /// and must retire this parent device if the owner reports a fatal error.
+    #[cfg(feature = "native-pair-experimental")]
+    #[allow(dead_code)] // intentionally not connected to the active worker
+    pub unsafe fn prepare_native_pair_owner(
+        &mut self, id: crate::native_pair::PairId, native: [u32;2], low: [u32;2],
+    ) -> Result<crate::native_pair::NativePairOwner<'_>> {
+        use crate::native_pair::{NativePairOwner, WorkerContext, WorkerMemory};
+        if !matches!(self.opening, super::Opening::BoundedDeferred(_))
+            || self.opening.key()!=Some(id.device) || self.adapter.key!=id.device
+            || self.pending.is_pending() {
+            return Err("native-pair resource experiment requires pinned idle bounded worker with existing counter route".into());
+        }
+        let instance=&self.instance.instance;
+        let props=instance.get_physical_device_properties(self.physical);
+        let mut budget=vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut memory=vk::PhysicalDeviceMemoryProperties2::default();
+        if self.adapter.memory_budget_supported {memory=memory.push_next(&mut budget);}
+        instance.get_physical_device_memory_properties2(self.physical,&mut memory);
+        let properties=memory.memory_properties;
+        let remaining=self.adapter.memory_budget_supported.then(||{
+            std::array::from_fn(|heap|budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap]))
+        });
+        let old=&self.objects.frames;
+        let ctx=WorkerContext{device:&self.device,queue:self.queue,family:self.adapter.family,key:self.adapter.key,
+            limits:self.adapter.limits,min_storage_alignment:props.limits.min_storage_buffer_offset_alignment.max(1),
+            max_stage_storage:props.limits.max_per_stage_descriptor_storage_buffers.min(props.limits.max_descriptor_set_storage_buffers),
+            max_push_constants:props.limits.max_push_constants_size,
+            memory:WorkerMemory{properties,remaining,old_total:old.allocation_bytes,
+                old_heap:(old.allocation_bytes>0).then_some(old.heap)}};
+        NativePairOwner::create(ctx,id,native,low).map_err(Into::into)
+    }
+
     /// Descriptor-visible bytes, excluding any allocation-only padding.
     pub fn mapped_bytes(&self) -> u64 {
         self.objects.frames.mapped_bytes
@@ -167,7 +206,7 @@ impl Gpu {
             properties = properties.push_next(&mut budget);
         }
         self.instance
-            .0
+            .instance
             .get_physical_device_memory_properties2(self.physical, &mut properties);
         let mem = properties.memory_properties;
         let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;

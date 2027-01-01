@@ -112,6 +112,7 @@ run_case() {
     echo "$name route=$route opens=$count PASS" >> "$HOME/summary"
 }
 if [[ "$FROST_CASES" == full ]]; then
+    run_case virtual_window_selection 0 0
     run_case virtual_shm_capture_parity 0 0
     run_case virtual_shm_capture_parity 1 1
 else

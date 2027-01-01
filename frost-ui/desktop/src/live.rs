@@ -48,6 +48,9 @@ pub struct Stats {
     pub effective_filter: Option<crate::scale::Filter>,
     /// Explicit originals-only fallback; not a measured game/monitor metric.
     pub generation_fallback: Option<&'static str>,
+    /// No Frost layer or capture is active: native game is visible after FG retirement.
+    /// No capture/copy/physical FPS sample can be inferred from this state.
+    pub native_passthrough: bool,
     /// Rolling 1s metrics; actual copies are submissions, never scan-out.
     pub rolling: Option<Snapshot>,
     /// Per-stage measurements sampled only when FROST_DIAGNOSTICS=1.

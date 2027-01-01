@@ -1,0 +1,110 @@
+#version 450
+// Experimental standalone native reconstruction. No runtime binding in Frost.
+// std430 inputs: separate RGB8 byte streams packed into uint words, little endian;
+// field ivec4 per low cell: xy Q16.16 low-pixel motion, z==1 known, w reserved;
+// native flags 2 bits/pixel, 16 pixels per uint: bit0 trusted static, bit1 occluded.
+// Output uint per native pixel: R/G/B low bytes + status high byte (1 fallback,
+// 2 known warp, 3 trusted static). NOT a presentation or FPS acknowledgement.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer A { uint a[]; };
+layout(set=0,binding=1,std430) readonly buffer B { uint b[]; };
+layout(set=0,binding=2,std430) readonly buffer Field { ivec4 cell[]; };
+layout(set=0,binding=3,std430) readonly buffer Mask { uint masks[]; };
+layout(set=0,binding=4,std430) writeonly buffer Out { uint outPixels[]; };
+layout(push_constant) uniform Args { ivec2 nativeSize; ivec2 lowSize; uint flags; int epoch; };
+const float CLEARANCE=0.0625; // inward guard on moving-axis RGB taps
+uint loadPacked(bool first,uint i) {
+    uint pos=3u*i, shift=(pos&3u)*8u, j=pos>>2u;
+    uint rgb=(first?a[j]:b[j])>>shift;
+    if(shift>8u) rgb|=(first?a[j+1u]:b[j+1u])<<(32u-shift);
+    return rgb&0xffffffu;
+}
+vec3 unpackRGB(uint p){return vec3(p&255u,(p>>8u)&255u,(p>>16u)&255u);}
+float blend1(float a0,float b0,float t){
+    precise float left=a0*(1.0-t);
+    precise float right=b0*t;
+    precise float v=left+right;
+    return v;
+}
+vec2 blend2(vec2 a0,vec2 b0,float t){
+    return vec2(blend1(a0.x,b0.x,t),blend1(a0.y,b0.y,t));
+}
+vec3 blend3(vec3 a0,vec3 b0,float t){
+    return vec3(blend1(a0.x,b0.x,t),blend1(a0.y,b0.y,t),blend1(a0.z,b0.z,t));
+}
+uint indexOf(ivec2 p,ivec2 size){return uint(p.y*size.x+p.x);}
+bool readField(ivec2 p,out ivec2 v) {
+    ivec4 f=cell[indexOf(p,lowSize)];v=f.xy;
+    ivec2 limit=lowSize*65536;
+    return f.z==1&&f.w==epoch&&all(greaterThanEqual(v,-limit))&&all(lessThanEqual(v,limit));
+}
+bool sampleField(ivec2 p,out vec2 d,out bvec2 stationary) {
+    precise vec2 v=(vec2(p)+vec2(0.5))*vec2(lowSize);
+    precise vec2 f=v/vec2(nativeSize)-vec2(0.5);
+    f=clamp(f,vec2(0),vec2(lowSize-1)); // field cell coverage only
+    ivec2 lo=ivec2(floor(f)),hi=min(lo+1,lowSize-1);
+    vec2 t=f-vec2(lo);
+    if(t.x==0.0) hi.x=lo.x;
+    if(t.y==0.0) hi.y=lo.y;
+    ivec2 a0,b0,c0,d0;
+    if(!readField(lo,a0)||!readField(ivec2(hi.x,lo.y),b0)||
+       !readField(ivec2(lo.x,hi.y),c0)||!readField(hi,d0))return false;
+    ivec2 mn=min(min(a0,b0),min(c0,d0)),mx=max(max(a0,b0),max(c0,d0));
+    // Reject abrupt motion transitions, not an occlusion detector. Bounded
+    // within 2 low pixels per axis for numerical tolerance/edge safety.
+    if(any(greaterThan(mx-mn,ivec2(131072))))return false;
+    stationary=bvec2(mn.x==0&&mx.x==0,mn.y==0&&mx.y==0);
+    precise vec2 one=blend2(vec2(a0)/65536.0,vec2(b0)/65536.0,t.x);
+    precise vec2 two=blend2(vec2(c0)/65536.0,vec2(d0)/65536.0,t.x);
+    precise vec2 low=blend2(one,two,t.y);
+    precise vec2 native=low*vec2(nativeSize);
+    d=native/vec2(lowSize);
+    return true;
+}
+bool rgbInside(vec2 p,bvec2 stationary){
+    vec2 end=vec2(nativeSize-1);
+    if(any(lessThan(p,vec2(0)))||any(greaterThan(p,end)))return false;
+    // At exact stationary axes the endpoints are native integer centers.
+    // Moving axes lose a narrow uncertain boundary strip instead of clamping.
+    if(!stationary.x&&(p.x<CLEARANCE||p.x>end.x-CLEARANCE))return false;
+    if(!stationary.y&&(p.y<CLEARANCE||p.y>end.y-CLEARANCE))return false;
+    return true;
+}
+vec3 rgbSample(bool first,vec2 p){
+    ivec2 lo=ivec2(floor(p)),hi=min(lo+1,nativeSize-1);
+    vec2 t=p-vec2(lo);
+    vec3 a0=unpackRGB(loadPacked(first,indexOf(lo,nativeSize)));
+    vec3 b0=unpackRGB(loadPacked(first,indexOf(ivec2(hi.x,lo.y),nativeSize)));
+    vec3 c0=unpackRGB(loadPacked(first,indexOf(ivec2(lo.x,hi.y),nativeSize)));
+    vec3 d0=unpackRGB(loadPacked(first,indexOf(hi,nativeSize)));
+    return blend3(blend3(a0,b0,t.x),blend3(c0,d0,t.x),t.y);
+}
+void main(){
+    // Host also validates descriptor sizes, source/slot/epoch ownership,
+    // device storage limits & memory budget. No valid output on malformed layout.
+    if(epoch<=0||(flags&~1u)!=0u||any(lessThan(nativeSize,ivec2(1)))||any(greaterThan(nativeSize,ivec2(8192)))||
+       any(lessThan(lowSize,ivec2(1)))||any(greaterThan(lowSize,nativeSize))||
+       any(greaterThan(nativeSize,4*lowSize)))return; // axis ratio <=4
+    uint n=uint(nativeSize.x*nativeSize.y),nf=uint(lowSize.x*lowSize.y);
+    if(uint(a.length())<(3u*n+3u)/4u||uint(b.length())<(3u*n+3u)/4u||
+       uint(cell.length())<nf||uint(masks.length())<(n+15u)/16u||uint(outPixels.length())<n)return;
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,nativeSize)))return;
+    uint i=indexOf(p,nativeSize),old=loadPacked(true,i);
+    uint mask=(masks[i>>4u]>>((i&15u)*2u))&3u;
+    uint fallback=old|(1u<<24u);
+    if((flags&1u)!=0u||(mask&2u)!=0u){outPixels[i]=fallback;return;}
+    if((mask&1u)!=0u){outPixels[i]=old|((old==loadPacked(false,i)?3u:1u)<<24u);return;}
+    vec2 d;bvec2 stationary;
+    if(!sampleField(p,d,stationary)){outPixels[i]=fallback;return;}
+    precise vec2 halfD=d*0.5;
+    precise vec2 pa=vec2(p)-halfD,pb=vec2(p)+halfD;
+    if(!rgbInside(pa,stationary)||!rgbInside(pb,stationary)){outPixels[i]=fallback;return;}
+    vec3 sourceA=rgbSample(true,pa),sourceB=rgbSample(false,pb);
+    // A low-grid match cannot establish native visibility. Conservative
+    // per-pixel corroboration: inconsistent endpoints fall back exactly.
+    if(any(greaterThan(abs(sourceA-sourceB),vec3(40)))){outPixels[i]=fallback;return;}
+    precise vec3 rgb=blend3(sourceA,sourceB,0.5);
+    uvec3 c=uvec3(clamp(floor(rgb+vec3(0.5)),vec3(0),vec3(255)));
+    outPixels[i]=c.r|(c.g<<8u)|(c.b<<16u)|(2u<<24u);
+}

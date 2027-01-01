@@ -6,6 +6,8 @@ use crate::{
     gpu_choice::{Choice as GpuChoice, State as GpuState},
     hotkey,
     profile_match::Rule,
+    overlay::WindowIdentity,
+    window_choice::{Inventory as WindowInventory, State as WindowState},
 };
 use iced::{
     keyboard::{self, key::Named, Key},
@@ -93,6 +95,10 @@ impl TextField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusKey {
     Primary,
+    WindowToggle,
+    WindowRefresh,
+    WindowAutomatic,
+    WindowEntry(usize),
     Policy(crate::live::GenerationPolicy),
     Tab(Tab),
     Generation(Generation),
@@ -111,8 +117,10 @@ pub enum FocusKey {
     HudScale(bool),
     HudOpacity(bool),
     HudMetric(MetricId),
+    HudGraphs,
     Diagnostics,
     HudDetails,
+    HudPreviewDetail,
     Metric(usize),
     BaselineSave,
     BaselineClear,
@@ -136,6 +144,7 @@ pub enum Event {
     FocusText(TextField),
     Diagnostics(bool),
     HudDetails(bool),
+    HudPreviewDetail(bool),
     SaveBaseline,
     ClearBaseline,
     ReduceMotion(bool),
@@ -156,6 +165,10 @@ pub enum Event {
     Policy(crate::live::GenerationPolicy),
     GpuSelected(GpuChoice),
     GpuRefresh,
+    WindowToggle,
+    WindowRefresh,
+    WindowAutomatic,
+    WindowSelected(WindowIdentity),
     Filter(Filter),
     Size(SizeMode),
     Input(Input),
@@ -166,6 +179,7 @@ pub enum Event {
     HudScale(u16),
     HudOpacity(u8),
     HudMetric(MetricId, bool),
+    HudGraphs(bool),
     Metric(usize, bool),
     Primary,
     Escape,
@@ -201,6 +215,7 @@ pub struct Snapshot {
     pub baseline_saved: bool,
     pub can_save_baseline: bool,
     pub hud_details: bool,
+    pub hud_preview_detail: bool,
     pub reduced_motion: bool,
     pub transition_progress: f32,
     pub shortcut: hotkey::State,
@@ -218,6 +233,7 @@ pub struct Snapshot {
     pub pace_limit: Rate,
     pub adaptive_target: Rate,
     pub generation_policy: crate::live::GenerationPolicy,
+    pub target_window: WindowState<WindowIdentity>,
     pub gpu: GpuState,
     pub gpu_storage: &'static str,
     pub gpu_active: String,
@@ -226,6 +242,9 @@ pub struct Snapshot {
     /// Visible reason when the attached overlay has not received fresh data,
     /// lost its target, or otherwise cannot safely present its latest image.
     pub capture_detail: Option<String>,
+    /// A native refusal creates no layer or frame samples. Keep it visible
+    /// outside the scrolling settings cards on every tab.
+    pub native_passthrough: bool,
     pub input: Input,
     pub effective_processing: Option<String>,
     pub effective_capture: Option<String>,
@@ -242,12 +261,20 @@ pub struct Snapshot {
     pub scaling_error: Option<&'static str>,
     pub hud: bool,
     pub hud_config: HudConfig,
+    pub hud_availability: crate::hud_layout::Availability,
+    pub hud_preview: Option<(iced::widget::image::Handle, iced::widget::image::Handle)>,
+    pub hud_preview_viewport: Option<(u32,u32)>,
     pub metrics: Vec<Metric>,
     pub session: Session,
 }
 impl Snapshot {
     fn gpu_editable(&self) -> bool {
         matches!(self.session, Session::Idle | Session::Failed(_)) && !self.gpu.refreshing()
+    }
+    fn window_editable(&self) -> bool {
+        self.output == Output::Window
+            && matches!(self.session, Session::Idle | Session::Failed(_))
+            && !self.confirming
     }
     pub fn action(&self, event: &Event) -> Option<Action> {
         match (&self.session, event) {
@@ -268,6 +295,18 @@ impl Snapshot {
         let mut items = Vec::new();
         if self.action(&Event::Primary).is_some() {
             items.push((FocusKey::Primary, Event::Primary));
+        }
+        if self.window_editable() {
+            items.push((FocusKey::WindowToggle, Event::WindowToggle));
+            if self.target_window.open {
+                items.push((FocusKey::WindowAutomatic, Event::WindowAutomatic));
+                if !self.target_window.refreshing() {
+                    items.push((FocusKey::WindowRefresh, Event::WindowRefresh));
+                    items.extend(self.target_window.entries().iter().enumerate().map(|(i, entry)| {
+                        (FocusKey::WindowEntry(i), Event::WindowSelected(entry.key.clone()))
+                    }));
+                }
+            }
         }
         items.extend(
             Tab::ALL
@@ -334,7 +373,7 @@ impl Snapshot {
                 }
                 items.extend(
                     Preset::ALL
-                        .into_iter()
+                        .into_iter().filter(|p| *p != Preset::Custom).chain([Preset::Custom])
                         .map(|p| (FocusKey::HudPreset(p), Event::HudPreset(p))),
                 );
                 if self.hud {
@@ -363,22 +402,16 @@ impl Snapshot {
                                 }),
                             ));
                         }
-                        if self.hud_config.preset == Preset::Custom {
-                            items.extend(
-                                MetricId::ALL
-                                    .into_iter()
-                                    .filter(|id| optional_metric(*id))
-                                    .map(|id| {
-                                        (
-                                            FocusKey::HudMetric(id),
-                                            Event::HudMetric(
-                                                id,
-                                                !self.hud_config.custom.contains(id),
-                                            ),
-                                        )
-                                    }),
-                            );
-                        }
+                    }
+                    if self.hud_config.preset == Preset::Custom {
+                        items.extend(custom_choices(self.hud_availability).map(|id| (
+                            FocusKey::HudMetric(id),
+                            Event::HudMetric(id, !self.hud_config.custom.contains(id)),
+                        )));
+                        items.push((FocusKey::HudGraphs, Event::HudGraphs(!self.hud_config.custom.graphs())));
+                    }
+                    if self.hud_preview.is_some() {
+                        items.push((FocusKey::HudPreviewDetail, Event::HudPreviewDetail(!self.hud_preview_detail)));
                     }
                 }
             }
@@ -595,6 +628,67 @@ fn primary(s: &Snapshot, caption: &'static str) -> View {
         .on_press_maybe(enabled.then_some(Event::Primary))
         .into()
 }
+fn window_picker_button(s: &Snapshot) -> View {
+    let caption = if s.target_window.open && s.window_editable() {
+        "Ocultar selector"
+    } else if s.target_window.selected().is_some() {
+        "Cambiar ventana"
+    } else {
+        "Elegir ventana"
+    };
+    let focused = s.focus == Some(FocusKey::WindowToggle);
+    button(text(caption).size(14).center().width(Fill))
+        .width(151)
+        .height(44)
+        .style(move |_, status| control_style(false, focused, false, status))
+        .on_press_maybe(s.window_editable().then_some(Event::WindowToggle))
+        .into()
+}
+
+fn window_picker(s: &Snapshot) -> View {
+    let state = &s.target_window;
+    let selected = state.selected();
+    let mut body = column![
+        note(selected.map_or_else(
+            || "Destino actual: Automático (ventana enfocada al llegar a cero).".into(),
+            |entry| format!("Destino actual: {}", entry.label)
+        )),
+        row![
+            control(s, FocusKey::WindowAutomatic, "Automático", selected.is_none(), Some(Event::WindowAutomatic)),
+            control(s, FocusKey::WindowRefresh,
+                if state.refreshing() { "Buscando ventanas…" } else { "Actualizar lista" },
+                false,
+                (!state.refreshing()).then_some(Event::WindowRefresh))
+        ].spacing(6),
+    ].spacing(6);
+    if state.refreshing() {
+        body = body.push(note("Consultando ventanas X11 y XWayland…"));
+    } else {
+        match &state.inventory {
+            WindowInventory::Ready(entries) if !entries.is_empty() => {
+                let mut list = column![].spacing(5);
+                for (i, entry) in entries.iter().enumerate() {
+                    list = list.push(control(
+                        s, FocusKey::WindowEntry(i), entry.label.clone(),
+                        selected.is_some_and(|x| x.key == entry.key),
+                        Some(Event::WindowSelected(entry.key.clone())),
+                    ));
+                }
+                // Independent bounded scroll keeps controls adjacent to the
+                // launch action, even with many open windows.
+                let height = (entries.len().min(4) * 38).max(38) as f32;
+                body = body.push(scrollable(list).width(Fill).height(Length::Fixed(height)));
+            }
+            WindowInventory::Failed(reason) => {
+                body = body.push(text(reason.clone()).size(13).color(AMBER));
+            }
+            _ => body = body.push(note("No hay ventanas compatibles. Abre el juego y actualiza la lista.")),
+        }
+    }
+    body = body.push(note("Frost conserva la elección hasta cambiarla. Si la ventana se cierra, no se sustituirá por otra."));
+    card("Elegir ventana", body, s.transition_progress)
+}
+
 fn rate_step(rate: Rate, forward: bool) -> Option<Rate> {
     let index = Rate::ALL.iter().position(|v| *v == rate)?;
     let next = if forward {
@@ -729,7 +823,7 @@ fn rejection_hint(reason: &str) -> Option<&'static str> {
         Some("OpticalDimensions") => Some("El tamaño de proceso supera el límite de generación. Reduce el porcentaje o desactívala."),
         Some("ProcessingGeometry" | "InvalidRatio") => Some("Tamaño de proceso no válido. Elige otro porcentaje."),
         Some("FrameBytes" | "CacheBudget" | "CpuBudget") => Some("La imagen supera el presupuesto de memoria. Prueba una ventana menor."),
-        Some("TransportDimensions") => Some("Tamaño de salida no admitido. Comprueba el mínimo de 160 × 90 y los límites del destino."),
+        Some("TransportDimensions") => Some("Tamaño de salida no admitido por el destino; revisa los límites de la ventana y el monitor."),
         Some("RequestLimit") => Some("La transferencia supera el tamaño de petición admitido por X11."),
         Some("TransportRate") => Some("La transferencia solicitada supera el caudal permitido."),
         Some("RuntimeDeadline") => Some("El procesamiento superó el tiempo disponible para este fotograma."),
@@ -798,7 +892,7 @@ fn glance(s: &Snapshot) -> View {
             .get(i)
             .and_then(|m| m.value.as_deref())
             .unwrap_or("N/D");
-        let shown = if v.parse::<f64>().is_ok() { v } else { "—" };
+        let shown = if v.parse::<f64>().is_ok() { v } else if s.native_passthrough { "N/D" } else { "—" };
         r = r.push(
             container(
                 column![
@@ -1025,8 +1119,17 @@ fn home(s: &Snapshot) -> View {
             )
         ]
         .spacing(5),
-        note(target_hint(window, s.large_output))
+        note(if window && s.target_window.selected().is_some() {
+            "Frost utilizará solo la ventana elegida; la captura espera a que esté activa y visible."
+        } else {
+            target_hint(window, s.large_output)
+        })
     ];
+    if window {
+        if let Some(entry) = s.target_window.selected() {
+            capture = capture.push(note(format!("Ventana elegida · {}", entry.label)));
+        }
+    }
     if let Some(detail) = &s.capture_detail {
         capture = capture.push(text(detail.clone()).size(13).color(AMBER));
     }
@@ -1084,32 +1187,35 @@ fn stats(s: &Snapshot) -> View {
         ));
     }
     let diagnostics = card("Medición", detail, s.transition_progress);
-    let mut hud = column![];
-    for group in Preset::ALL.chunks(2) {
+    let mut hud = column![text("Presets").size(15).color(INK)];
+    let presets: Vec<_> = Preset::ALL.into_iter().filter(|p| *p != Preset::Custom).collect();
+    for group in presets.chunks(2) {
         let mut r = row![].spacing(5);
         for &p in group {
             r = r.push(control(
                 s,
                 FocusKey::HudPreset(p),
-                p.label(),
+                preset_caption(p, s.hud_availability),
                 s.hud_config.preset == p,
                 Some(Event::HudPreset(p)),
             ));
         }
         hud = hud.push(r);
     }
+    hud = hud.push(text("Configuración personalizada").size(15).color(INK));
+    hud = hud.push(control(s, FocusKey::HudPreset(Preset::Custom), "Personalizado", s.hud_config.preset == Preset::Custom, Some(Event::HudPreset(Preset::Custom))));
     hud = hud.push(note(
-        "Sobre la ventana original · fuente capturada y copias X11; FPS físicos N/D.",
+        "Sobre la ventana original · fuente capturada y copias X11. Frost no mide los FPS físicos.",
     ));
-    hud = hud.push(note(crate::hud_layout::AMD_DRM_SCOPE_NOTE));
+
     if s.hud {
         hud = hud.push(control(
             s,
             FocusKey::HudDetails,
             if s.hud_details {
-                "Cerrar personalización"
+                "Cerrar apariencia"
             } else {
-                "Personalizar HUD"
+                "Posición, tamaño y opacidad"
             },
             s.hud_details,
             Some(Event::HudDetails(!s.hud_details)),
@@ -1178,34 +1284,58 @@ fn stats(s: &Snapshot) -> View {
                 .spacing(5)
                 .align_y(Alignment::Center),
             );
-            if s.hud_config.preset == Preset::Custom {
-                for &id in MetricId::ALL.iter().filter(|id| optional_metric(**id)) {
-                    let on = s.hud_config.custom.contains(id);
-                    hud = hud.push(control(
-                        s,
-                        FocusKey::HudMetric(id),
-                        format!("{} {}", if on { "✓" } else { "+" }, id.label()),
-                        on,
-                        Some(Event::HudMetric(id, !on)),
-                    ));
-                }
-            }
         }
+        if s.hud_config.preset == Preset::Custom {
+            hud = hud.push(note("Selecciona varias estadísticas: todas aparecen juntas."));
+            let choices: Vec<_> = custom_choices(s.hud_availability).collect();
+            for group in choices.chunks(2) {
+                let mut r = row![].spacing(5);
+                for &id in group {
+                    let on = s.hud_config.custom.contains(id);
+                    r = r.push(control(s, FocusKey::HudMetric(id),
+                        format!("{} {}", if on { "✓" } else { "+" }, id.label()),
+                        on, Some(Event::HudMetric(id, !on))));
+                }
+                hud = hud.push(r);
+            }
+            let graphs = s.hud_config.custom.graphs();
+            hud = hud.push(control(s, FocusKey::HudGraphs,
+                if graphs { "✓ Gráficas" } else { "+ Gráficas" },
+                graphs, Some(Event::HudGraphs(!graphs))));
+        }
+        // One cached representation, after the controls of the selected mode.
+        hud = hud.push(text("Vista previa · Ejemplo (datos simulados)").size(15).color(INK));
+        if let Some((w,h)) = s.hud_preview_viewport {
+            hud = hud.push(note(format!("Ventana representada: {w} × {h}")));
+        }
+        if let Some((overview, detail)) = &s.hud_preview {
+            hud = hud.push(iced::widget::image(overview.clone()).width(Fill));
+            hud = hud.push(control(s, FocusKey::HudPreviewDetail,
+                if s.hud_preview_detail { "Ocultar detalle" } else { "Ver detalle ampliado" },
+                s.hud_preview_detail, Some(Event::HudPreviewDetail(!s.hud_preview_detail))));
+            if s.hud_preview_detail {
+                hud = hud.push(text("Detalle ampliado · mismo ejemplo").size(14).color(INK));
+                hud = hud.push(iced::widget::image(detail.clone()).width(Fill));
+            }
+        } else {
+            hud = hud.push(note("No hay métricas disponibles o el HUD no cabe en esta ventana."));
+        }
+        hud = hud.push(note("Los sensores no disponibles se omiten; los datos reales solo aparecen durante una sesión."));
     }
     let hud = card("HUD", hud, s.transition_progress);
     column![glance(s), row![diagnostics, hud].spacing(10)]
         .spacing(10)
         .into()
 }
-fn optional_metric(id: MetricId) -> bool {
-    !matches!(
-        id,
-        MetricId::Source
-            | MetricId::RealCopied
-            | MetricId::GeneratedCopied
-            | MetricId::TotalCopied
-            | MetricId::Physical
-    )
+fn preset_caption(preset: Preset, availability: crate::hud_layout::Availability) -> String {
+    if preset == Preset::Off { return preset.label().into(); }
+    let mask = preset.metrics(Default::default());
+    let count = custom_choices(availability).filter(|id| mask.contains(*id)).count();
+    format!("{} · {}{}", preset.label(), count,
+        if mask.graphs() { " + gráficas" } else { "" })
+}
+fn custom_choices(availability: crate::hud_layout::Availability) -> impl Iterator<Item=MetricId> {
+    MetricId::ALL.into_iter().filter(move |id| availability.supports(*id))
 }
 fn profiles(s: &Snapshot) -> View {
     let mut list = column![].spacing(5);
@@ -1474,6 +1604,12 @@ fn advanced(s: &Snapshot) -> View {
         .into()
 }
 
+fn persistent_native_status(s: &Snapshot) -> Option<&str> {
+    if s.native_passthrough && matches!(s.session, Session::Suspended(_)) {
+        s.capture_detail.as_deref()
+    } else { None }
+}
+
 pub fn view(s: Snapshot) -> View {
     let window = s.output == Output::Window;
     let warn = matches!(
@@ -1482,13 +1618,21 @@ pub fn view(s: Snapshot) -> View {
     ) || (matches!(s.session, Session::Idle) && s.start_error.is_some());
     let (status, caption) = match &s.session {
         Session::Idle => (
-            s.start_error
-                .unwrap_or(if window {
-                    "Enfoca la ventana durante los 5 s"
+            if let Some(reason) = s.start_error {
+                reason.to_owned()
+            } else if window {
+                if let Some(entry) = s.target_window.selected() {
+                    let mut short = entry.label.chars().take(36).collect::<String>();
+                    if entry.label.chars().count() > 36 {
+                        short.push('…');
+                    }
+                    format!("Ventana · {short}")
                 } else {
-                    "El visor se abrirá en 5 s"
-                })
-                .to_owned(),
+                    "Enfoca la ventana durante los 5 s".into()
+                }
+            } else {
+                "El visor se abrirá en 5 s".into()
+            },
             "Iniciar",
         ),
         Session::Waiting { remaining: 0, demo } => (
@@ -1505,6 +1649,8 @@ pub fn view(s: Snapshot) -> View {
                 "{} · {remaining} s",
                 if *demo {
                     "Preparando visor"
+                } else if s.target_window.selected().is_some() {
+                    "Preparando ventana elegida"
                 } else {
                     "Enfoca la ventana"
                 }
@@ -1554,6 +1700,7 @@ pub fn view(s: Snapshot) -> View {
         ]
         .spacing(4)
         .width(Length::FillPortion(3)),
+        window_picker_button(&s),
         primary(&s, caption)
     ]
     .spacing(14)
@@ -1574,15 +1721,20 @@ pub fn view(s: Snapshot) -> View {
         Tab::Profiles => profiles(&s),
         Tab::Advanced => advanced(&s),
     };
+    let mut layout = column![header].spacing(11);
+    if let Some(detail) = persistent_native_status(&s) {
+        layout = layout.push(container(column![
+            text("Frost no está aplicando una capa al juego").size(14).color(AMBER),
+            text(detail.to_owned()).size(12).color(INK),
+        ].spacing(3)).padding(8).width(Fill).style(|_| surface(1.)));
+    }
+    if s.window_editable() && s.target_window.open {
+        layout = layout.push(window_picker(&s));
+    }
     container(
-        column![
-            header,
-            nav,
-            scrollable(container(body).width(Fill))
-                .width(Fill)
-                .height(Fill)
-        ]
-        .spacing(11),
+        layout.push(nav).push(
+            scrollable(container(body).width(Fill)).width(Fill).height(Fill)
+        ),
     )
     .width(Fill)
     .height(Fill)
@@ -1604,6 +1756,7 @@ mod tests {
             baseline_saved: false,
             can_save_baseline: false,
             hud_details: false,
+            hud_preview_detail: false,
             reduced_motion: false,
             transition_progress: 1.,
             shortcut: Default::default(),
@@ -1621,12 +1774,14 @@ mod tests {
             pace_limit: Rate::DEFAULT_LIMIT,
             adaptive_target: Rate::DEFAULT_TARGET,
             generation_policy: Default::default(),
+            target_window: Default::default(),
             gpu: GpuState::default(),
             gpu_storage: "Preferencia global guardada localmente.",
             gpu_active: "Generación · sin sesión".into(),
             gpu_scaling: "Escalado · sin sesión".into(),
             active_mode: None,
             capture_detail: None,
+            native_passthrough: false,
             input: Input::Small,
             effective_processing: None,
             effective_capture: None,
@@ -1643,6 +1798,9 @@ mod tests {
             planned_output: "1120 × 630".into(),
             hud: true,
             hud_config: HudConfig::default(),
+            hud_availability: Default::default(),
+            hud_preview: None,
+            hud_preview_viewport: None,
             metrics: [
                 "FPS fuente",
                 "FPS generados",
@@ -1678,6 +1836,37 @@ mod tests {
         assert!(!s.focus_items().iter().any(|(key, _)| matches!(key, FocusKey::Gpu(_) | FocusKey::GpuRefresh)));
         let _ = view(s);
     }
+    #[test]
+    fn custom_combines_visible_choices_without_opening_details() {
+        let mut s = fixture();
+        s.tab = Tab::Stats;
+        s.hud = true;
+        s.hud_details = false;
+        s.hud_config.preset = Preset::Custom;
+        s.hud_config.custom.set(MetricId::Ram, true);
+        let items = s.focus_items();
+        assert!(items.contains(&(FocusKey::HudMetric(MetricId::Source),
+            Event::HudMetric(MetricId::Source, false))));
+        assert!(items.contains(&(FocusKey::HudMetric(MetricId::Ram),
+            Event::HudMetric(MetricId::Ram, false))));
+        assert!(items.iter().any(|(key, _)| *key == FocusKey::HudGraphs));
+        assert!(!items.iter().any(|(key, _)| matches!(key,
+            FocusKey::HudMetric(MetricId::Physical | MetricId::Gpu))));
+    }
+    #[test]
+    fn native_refusal_is_persistent_on_every_tab() {
+        for tab in Tab::ALL {
+            let mut s = fixture();
+            s.native_passthrough = true;
+            s.session = Session::Suspended("Juego original · sin capa".into());
+            s.capture_detail = Some("Límite 1280×720. HUD no visible. FPS N/D, nuevos 0.".into());
+            s.tab = *tab;
+            assert_eq!(persistent_native_status(&s), s.capture_detail.as_deref());
+            let _ = view(s);
+        }
+        assert!(persistent_native_status(&fixture()).is_none());
+    }
+
     #[test]
     fn action_tracks_host_session() {
         let mut s = fixture();
@@ -1759,7 +1948,7 @@ mod tests {
     #[test]
     fn distinguish_capacity_memory_and_incomplete_errors() {
         for (error, hint) in [
-            ("Resolución no disponible: TransportDimensions { requested:", "mínimo"),
+            ("Resolución no disponible: TransportDimensions { requested:", "monitor"),
             ("Memoria insuficiente para esta resolución: CpuBudget { needed:", "presupuesto"),
             ("No se pudo determinar presupuesto de memoria disponible", "consultar"),
             ("No se pudo preparar FG 800×600, 1 intermedios. No se puede ampliar FG sin VK_EXT_memory_budget", "Falta VK_EXT"),
@@ -1825,6 +2014,34 @@ mod tests {
             );
             assert!(!target_hint(false, experimental).contains("Wayland"));
         }
+    }
+
+    #[test]
+    fn window_picker_available_only_for_idle_window_sessions() {
+        let mut s = fixture();
+        assert!(!s.focus_items().iter().any(|(key, _)| *key == FocusKey::WindowToggle));
+        s.output = Output::Window;
+        assert!(s.focus_items().contains(&(FocusKey::WindowToggle, Event::WindowToggle)));
+        s.target_window.toggle();
+        assert!(s.focus_items().contains(&(FocusKey::WindowAutomatic, Event::WindowAutomatic)));
+        assert!(!s.focus_items().contains(&(FocusKey::WindowRefresh, Event::WindowRefresh)));
+        assert!(s.target_window.take_refresh());
+        s.target_window.finish_refresh(WindowInventory::Ready(vec![]));
+        assert!(s.focus_items().contains(&(FocusKey::WindowRefresh, Event::WindowRefresh)));
+        for session in [Session::Waiting { remaining: 5, demo: false },
+            Session::Running("En curso".into()), Session::Suspended("En pausa".into()), Session::Stopping] {
+            s.session = session;
+            assert!(!s.focus_items().iter().any(|(key, _)| matches!(key, FocusKey::WindowToggle | FocusKey::WindowRefresh | FocusKey::WindowAutomatic | FocusKey::WindowEntry(_))));
+        }
+    }
+
+    #[test]
+    fn transport_and_validity_rejections_are_never_mislabeled_as_minimum() {
+        let reason = "Resolución no disponible: TransportDimensions { requested: 3840 × 2160 }";
+        assert!(!rejection_hint(reason).unwrap().contains("mínimo"));
+        let selected = "La ventana seleccionada se cerró o cambió de identidad; vuelve a seleccionarla.";
+        assert_eq!(failure_status(&fixture(), selected), selected);
+        assert!(rejection_hint(selected).is_none());
     }
 
     #[test]

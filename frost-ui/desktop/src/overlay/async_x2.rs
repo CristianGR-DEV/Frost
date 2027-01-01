@@ -352,7 +352,7 @@ impl Worker {
 /// Final owner-side guard. A generated slot's target is not a completion
 /// deadline: reserve at most one software-refresh interval for its copy,
 /// while preserving the measured next-original copy and capture reserve.
-pub(super) fn permit_output(
+pub(super) fn output_deadline(
     cadence: &Cadenced,
     slot: Slot,
     size: Resolution,
@@ -361,18 +361,18 @@ pub(super) fn permit_output(
     options: GenerationOptions,
     pacer: &Pacer,
     cancelled: bool,
-) -> bool {
+) -> Option<Instant> {
     use frost_vulkan_demo::live_budget::{CurrentOutput, UsefulOutput};
-    let Ok((period, _)) = latency_limit(options) else { return false };
+    let Ok((period, _)) = latency_limit(options) else { return None };
     let Some(slot_deadline) = slot.due.checked_add(period).and_then(|t| origin.checked_add(t))
-        else { return false };
+        else { return None };
     let Some(next_original_deadline) = cadence.planner.next_original_deadline()
-        .and_then(|t| origin.checked_add(t)) else { return false };
-    let Some(capture) = pacer.capture_worst() else { return false };
+        .and_then(|t| origin.checked_add(t)) else { return None };
+    let Some(capture) = pacer.capture_worst() else { return None };
     let copy = pacer.copy_worst();
     let now = Instant::now();
     let size = (usize::from(size.width), usize::from(size.height));
-    UsefulOutput {
+    let output = UsefulOutput {
         epoch: surface_epoch,
         size,
         slot_deadline,
@@ -380,12 +380,38 @@ pub(super) fn permit_output(
         generated_copy_cost: copy,
         original_copy_cost: copy,
         safety_margin: capture.saturating_add(Duration::from_millis(1)),
-    }.permit(CurrentOutput {
+    };
+    output.permit(CurrentOutput {
         epoch: surface_epoch,
         size,
         cancelled,
         original_ready: next_original_deadline <= now,
-    }, now).is_ok()
+    }, now).ok()?;
+    // Existing admission reserves the generated copy cost at the start.
+    // Carry the corresponding absolute completion deadline through upload.
+    copy_completion_deadline(output)
+}
+
+fn copy_completion_deadline(output: frost_vulkan_demo::live_budget::UsefulOutput) -> Option<Instant> {
+    output.latest_copy_start().ok()?.checked_add(output.generated_copy_cost?)
+}
+
+#[cfg(test)]
+#[test]
+fn absolute_completion_deadline_preserves_original_reserve() {
+    use frost_vulkan_demo::live_budget::UsefulOutput;
+    let base = Instant::now();
+    let ms = Duration::from_millis;
+    let output = UsefulOutput {
+        epoch: 1, size: (64,48), slot_deadline: base + ms(90),
+        next_original_deadline: base + ms(80), generated_copy_cost: Some(ms(5)),
+        original_copy_cost: Some(ms(7)), safety_margin: ms(3),
+    };
+    assert_eq!(copy_completion_deadline(output), Some(base + ms(70)));
+    let output = UsefulOutput { slot_deadline: base + ms(60), ..output };
+    assert_eq!(copy_completion_deadline(output), Some(base + ms(60)));
+    let output = UsefulOutput { generated_copy_cost: None, ..output };
+    assert!(copy_completion_deadline(output).is_none());
 }
 
 impl Drop for Worker {

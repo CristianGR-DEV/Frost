@@ -111,7 +111,8 @@ impl DeviceInfo {
 /// Read-only Vulkan enumeration. Returns all devices (including unsupported
 /// CPU devices); never selects another adapter on behalf of the caller.
 pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
-    let entry = Entry::linked();
+    // This local Entry outlives explicit instance destruction below.
+    let entry = load_entry()?;
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
     // SAFETY: local instance, valid chained create infos.
     unsafe {

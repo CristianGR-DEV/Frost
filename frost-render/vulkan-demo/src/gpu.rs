@@ -416,7 +416,7 @@ struct PairInput<'a> {
 /// 32x32 RGB samples. Both very different marginal color distributions and
 /// major direct pixel differences must hold. It deliberately skips some
 /// extreme fades/exposure changes, and cannot detect same-palette cuts.
-fn strong_scene_change(a: &[u8], b: &[u8], w: usize, h: usize) -> bool {
+pub(crate) fn strong_scene_change(a: &[u8], b: &[u8], w: usize, h: usize) -> bool {
     let (nx, ny) = (w.min(32), h.min(32));
     let mut histogram_a = [[0usize; 8]; 3];
     let mut histogram_b = [[0usize; 8]; 3];
@@ -595,30 +595,42 @@ pub fn preflight(info: &Adapter) -> Result<()> {
 }
 
 
-// Retain the creating instance and physical handle together for subsequent
-// budget queries. The instance must outlive the logical device.
-struct InstanceOwner(Instance);
+// Own the dynamically loaded entry until the instance (and all logical
+// devices retaining this owner) are destroyed. A function pointer must
+// never outlive the loader library that supplied it.
+struct InstanceOwner {
+    instance: Instance,
+    _entry: Entry,
+}
 impl Drop for InstanceOwner {
     fn drop(&mut self) {
-        unsafe { self.0.destroy_instance(None) }
+        unsafe { self.instance.destroy_instance(None) }
     }
 }
 fn with_instance<T>(f: impl FnOnce(Arc<InstanceOwner>) -> Result<T>) -> Result<T> {
-    let entry = Entry::linked();
+    // SAFETY: ash owns the loaded library; ownership transfers to the
+    // InstanceOwner on success. A missing loader is an ordinary error.
+    let entry = unsafe { Entry::load() }
+        .map_err(|reason| format!("Vulkan loader unavailable: {reason}"))?;
+    let version = unsafe { entry.try_enumerate_instance_version() }?
+        .unwrap_or(vk::API_VERSION_1_0);
+    if version < vk::API_VERSION_1_2 {
+        return Err(format!("Vulkan loader API 1.2 required (reported version {version:#x})").into());
+    }
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
     unsafe {
         let instance = entry.create_instance(
             &vk::InstanceCreateInfo::default().application_info(&app),
             None,
         )?;
-        f(Arc::new(InstanceOwner(instance)))
+        f(Arc::new(InstanceOwner { instance, _entry: entry }))
     }
 }
 
 /// Compatible devices and diagnostics. Does not allocate a frame buffer.
 pub fn adapters() -> Result<(Vec<Adapter>, Vec<String>)> {
     with_instance(|instance| {
-        let (found, rejected) = unsafe { adapters::discover(&instance.0) }?;
+        let (found, rejected) = unsafe { adapters::discover(&instance.instance) }?;
         Ok((
             found.into_iter().map(|candidate| candidate.info).collect(),
             rejected,
@@ -965,7 +977,7 @@ impl Gpu {
         monitor: Option<LoadMonitor>,
     ) -> Result<Self> {
         let key = opening.key();
-        let instance = &owner.0;
+        let instance = &owner.instance;
         let (mut found, mut rejected) = adapters::discover(instance)?;
         if key.is_none() {
             found.retain(|candidate| {

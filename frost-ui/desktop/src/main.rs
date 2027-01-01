@@ -26,6 +26,7 @@ mod portal;
 #[cfg(test)]
 mod stream;
 mod windows;
+mod window_choice;
 use cadence_ui::{Launch, Rate, Selection};
 use iced::{Element, Size, Subscription, Theme};
 use live::{Live, Stats};
@@ -222,6 +223,7 @@ struct App {
     diagnostics_open: bool,
     baseline: Option<diagnostics_ui::Baseline>,
     hud_details: bool,
+    hud_preview_detail: bool,
     reduced_motion: bool,
     tab_transition: Option<Instant>,
     transition_progress: f32,
@@ -229,6 +231,7 @@ struct App {
     auto_pending: bool,
     auto_active: bool,
     focus: Option<overlay::Deadline>,
+    target_window: window_choice::State<overlay::WindowIdentity>,
     countdown: Option<(Instant, bool, bool, Plan)>,
     pending_launch: Option<Launch>,
     active_launch: Option<Launch>,
@@ -245,6 +248,8 @@ struct App {
     selected: usize,
     removing: bool,
     meter: hud::Meter,
+    hud_preview_key: Option<(hud_layout::Config, hud_layout::Availability, (u32, u32))>,
+    hud_preview: Option<(iced::widget::image::Handle, iced::widget::image::Handle)>,
     gpu: gpu_choice::State,
     store: settings::Store,
 }
@@ -256,6 +261,7 @@ enum Message {
     FocusText(ui::TextField),
     Diagnostics(bool),
     HudDetails(bool),
+    HudPreviewDetail(bool),
     SaveBaseline,
     ClearBaseline,
     ReduceMotion(bool),
@@ -263,6 +269,11 @@ enum Message {
     Shortcut((u64, hotkey::Signal)),
     Authorize(bool),
     Preferred(hotkey::Key),
+    WindowToggle,
+    WindowRefresh,
+    WindowAutomatic,
+    WindowSelected(overlay::WindowIdentity),
+    WindowInventory(window_choice::Inventory<overlay::WindowIdentity>),
     GpuRefresh,
     GpuInventory(gpu_choice::Inventory),
     GpuSelected(gpu_choice::Choice),
@@ -291,6 +302,7 @@ enum Message {
     HudScale(u16),
     HudOpacity(u8),
     HudMetric(hud_layout::MetricId, bool),
+    HudGraphs(bool),
     Metric(usize, bool),
     Sample(Instant, hud::System),
     Start,
@@ -320,6 +332,37 @@ fn gpu_discovery_task() -> iced::Task<Message> {
             }
         },
         Message::GpuInventory,
+    )
+}
+
+// Query EWMH clients on a native worker. No window activation or capture;
+// a stalled server must not stall Iced's event loop.
+fn window_discovery_task() -> iced::Task<Message> {
+    iced::Task::perform(
+        async {
+            let (send, receive) = iced::futures::channel::oneshot::channel();
+            let spawn = std::thread::Builder::new()
+                .name("frost-window-discovery".into())
+                .spawn(move || {
+                    let inventory = match overlay::list_windows() {
+                        Ok(entries) => window_choice::Inventory::Ready(
+                            entries.into_iter().map(|entry| window_choice::Entry {
+                                key: entry.identity,
+                                label: entry.label,
+                            }).collect(),
+                        ),
+                        Err(reason) => window_choice::Inventory::Failed(reason),
+                    };
+                    let _ = send.send(inventory);
+                });
+            match spawn {
+                Ok(_) => receive.await.unwrap_or_else(|_| {
+                    window_choice::Inventory::Failed("Terminó la consulta de ventanas.".into())
+                }),
+                Err(reason) => window_choice::Inventory::Failed(reason.to_string()),
+            }
+        },
+        Message::WindowInventory,
     )
 }
 
@@ -486,6 +529,9 @@ impl App {
             diagnostics_open: false,
             baseline: None,
             hud_details: false,
+            // The overview shows placement, not legible text at ordinary display
+            // resolutions. Show the cached close-up first; users may collapse it.
+            hud_preview_detail: true,
             reduced_motion: false,
             tab_transition: None,
             transition_progress: 1.,
@@ -493,6 +539,7 @@ impl App {
             auto_pending: false,
             auto_active: false,
             focus: None,
+            target_window: Default::default(),
             countdown: None,
             pending_launch: None,
             active_launch: None,
@@ -509,6 +556,8 @@ impl App {
             selected: 0,
             removing: false,
             meter: hud::Meter::new(),
+            hud_preview_key: None,
+            hud_preview: None,
             gpu: gpu_choice::State::default(),
             store: settings::Store::default(),
         }
@@ -587,12 +636,9 @@ impl App {
             }
         }
         let scan = self.gpu.take_refresh().then(gpu_discovery_task);
+        let windows = self.target_window.take_refresh().then(window_discovery_task);
         let focus = self.native_focus.take().map(iced::widget::operation::focus);
-        match (scan, focus) {
-            (Some(scan), Some(focus)) => iced::Task::batch([scan, focus]),
-            (Some(task), None) | (None, Some(task)) => task,
-            (None, None) => iced::Task::none(),
-        }
+        iced::Task::batch([scan, windows, focus].into_iter().flatten())
     }
     fn subscription(&self) -> Subscription<Message> {
         // Iced's timer stream samples sysfs/procfs independently of playback.
@@ -631,6 +677,13 @@ impl App {
             self.transition_progress = 0.;
         }
     }
+    fn target_editable(&self) -> bool {
+        self.live.is_none()
+            && self.countdown.is_none()
+            && !self.stopping
+            && !self.removing
+            && self.profiles[self.selected].source == SOURCE[0]
+    }
     fn current_baseline(&self) -> Option<diagnostics_ui::Baseline> {
         let live = self.live.as_ref()?;
         diagnostics_ui::baseline(
@@ -668,6 +721,7 @@ impl App {
                 | Message::HudScale(_)
                 | Message::HudOpacity(_)
                 | Message::HudMetric(..)
+                | Message::HudGraphs(_)
                 | Message::Metric(..)
         );
         let publish = matches!(
@@ -678,6 +732,7 @@ impl App {
                 | Message::HudScale(_)
                 | Message::HudOpacity(_)
                 | Message::HudMetric(..)
+                | Message::HudGraphs(_)
                 | Message::Metric(..)
                 | Message::Sample(..)
                 | Message::Select(_)
@@ -694,6 +749,9 @@ impl App {
         }
         let automatic = self.auto_requested() && IDENTITY_READER.is_some();
         let legacy_gpu_harness = self.legacy_gpu_harness();
+        // Window selection is session-local and can never change a pending
+        // or active capture. Refresh completion may arrive after launch.
+        let editable = self.target_editable();
         let p = &mut self.profiles[self.selected];
         match message {
             Message::Tab(tab) => self.set_tab(tab),
@@ -735,6 +793,7 @@ impl App {
             Message::FocusText(field) => self.native_focus = Some(field.id()),
             Message::Diagnostics(open) => self.diagnostics_open = open,
             Message::HudDetails(open) => self.hud_details = open,
+            Message::HudPreviewDetail(open) => self.hud_preview_detail = open,
             Message::SaveBaseline => {
                 if let Some(baseline) = self.current_baseline() {
                     self.baseline = Some(baseline);
@@ -757,6 +816,20 @@ impl App {
                     }
                 }
             }
+            Message::WindowToggle if editable => self.target_window.toggle(),
+            Message::WindowRefresh if editable => self.target_window.request_refresh(),
+            Message::WindowAutomatic if editable && self.target_window.open => {
+                self.target_window.automatic();
+                self.error = None;
+            }
+            Message::WindowSelected(key) if editable => {
+                if self.target_window.choose(key) {
+                    self.error = None;
+                }
+            }
+            Message::WindowInventory(inventory) => self.target_window.finish_refresh(inventory),
+            Message::WindowToggle | Message::WindowRefresh | Message::WindowAutomatic
+            | Message::WindowSelected(_) => {}
             Message::GpuRefresh => {
                 if self.live.is_none() && self.countdown.is_none() && !self.stopping {
                     self.gpu.request_refresh();
@@ -873,6 +946,9 @@ impl App {
             Message::Source(v) => {
                 p.source = v;
                 p.normalize();
+                if v != SOURCE[0] {
+                    self.target_window.close();
+                }
             }
             Message::Hud(v) => {
                 p.hud = v;
@@ -890,6 +966,7 @@ impl App {
             Message::HudScale(v) => p.hud_config.scale_percent = v.clamp(65, 200),
             Message::HudOpacity(v) => p.hud_config.opacity_percent = v.clamp(20, 100),
             Message::HudMetric(id, v) => p.hud_config.custom.set(id, v),
+            Message::HudGraphs(v) => p.hud_config.custom.set_graphs(v),
             Message::Metric(i, v) => p.metrics[i] = v,
             Message::Sample(now, sample) => {
                 if let Some(live) = &self.live {
@@ -934,7 +1011,18 @@ impl App {
                 }
                 let start = Instant::now();
                 self.auto_pending = automatic && !demo;
-                self.focus = (!demo).then(|| overlay::Deadline::new(start + frost_ui::DELAY));
+                let chosen = self.target_window.selected().map(|entry| entry.key.clone());
+                eprintln!("FROST_LIFECYCLE event=start target={} fg={} hud={} filter={:?} processing={:?}",
+                    if demo { "demo" } else if chosen.is_some() { "explicit" } else { "focused" },
+                    launch.label(), p.hud, plan.effective_filter(), p.processing_percent);
+                self.target_window.close();
+                self.focus = (!demo).then(|| {
+                    if let Some(key) = chosen {
+                        overlay::Deadline::new_with_selected(start + frost_ui::DELAY, Some(key))
+                    } else {
+                        overlay::Deadline::new(start + frost_ui::DELAY)
+                    }
+                });
                 self.stats = Stats::default();
                 self.capture_freshness.reset();
                 self.meter.reset();
@@ -989,6 +1077,7 @@ impl App {
                             self.focus = None;
                             match result {
                                 Ok(t) => {
+                                    eprintln!("FROST_LIFECYCLE event=bound same_target=true");
                                     if std::mem::take(&mut self.auto_pending) {
                                         match self.resolve_profile(
                                             IDENTITY_READER.and_then(|read| read(&t)),
@@ -1006,6 +1095,7 @@ impl App {
                                     live::Input::Window(Box::new(t))
                                 }
                                 Err(error) => {
+                                    eprintln!("FROST_LIFECYCLE event=bind_refused");
                                     self.auto_pending = false;
                                     self.countdown = None;
                                     self.pending_launch = None;
@@ -1068,6 +1158,7 @@ impl App {
                     }
                     if live.finished() {
                         self.error = live.finish().err();
+                        eprintln!("FROST_LIFECYCLE event=ended error={}", self.error.is_some());
                         self.stats = live.stats();
                         self.live = None;
                         self.active_launch = None;
@@ -1088,8 +1179,30 @@ impl App {
         if publish {
             self.publish_hud();
         }
+        self.refresh_hud_preview();
     }
 
+    // Never rasterize inside view/snapshot. A handle remains stable between
+    // actual config, hardware-capability or output-geometry changes.
+    fn refresh_hud_preview(&mut self) {
+        if self.tab != ui::Tab::Stats {
+            return;
+        }
+        let p = &self.profiles[self.selected];
+        let viewport = self.live.as_ref()
+            .and_then(|_| self.stats.output)
+            .map(|r| (u32::from(r.width), u32::from(r.height)))
+            .unwrap_or((1920, 1080));
+        let key = (p.hud_config, self.meter.availability(), viewport);
+        if self.hud_preview_key == Some(key) {
+            return;
+        }
+        self.hud_preview_key = Some(key);
+        self.hud_preview = if p.hud {
+            hud::preview(key.0, key.1, key.2).and_then(|preview|
+                hud_preview_handle(preview, viewport))
+        } else { None };
+    }
     fn ui_snapshot(&self) -> ui::Snapshot {
         let p = &self.profiles[self.selected];
         let mut capture_detail = None;
@@ -1136,10 +1249,9 @@ impl App {
             _ => ui::Filter::Off,
         };
         let live = self.live.as_ref();
-        let diagnostics = self
-            .diagnostics_open
+        let diagnostics = (self.tab == ui::Tab::Stats && self.diagnostics_open)
             .then(|| diagnostics_ui::details(self.stats, live.is_some(), capture_suspended));
-        let comparison = self.diagnostics_open.then(|| {
+        let comparison = (self.tab == ui::Tab::Stats && self.diagnostics_open).then(|| {
             diagnostics_ui::comparison(
                 self.baseline,
                 self.stats,
@@ -1158,6 +1270,7 @@ impl App {
             baseline_saved: self.baseline.is_some(),
             can_save_baseline: self.current_baseline().is_some(),
             hud_details: self.hud_details,
+            hud_preview_detail: self.hud_preview_detail,
             reduced_motion: self.reduced_motion,
             transition_progress: self.transition_progress,
             shortcut: self.shortcut.clone(),
@@ -1185,10 +1298,12 @@ impl App {
             pace_limit: p.pace_limit,
             adaptive_target: p.adaptive_target,
             generation_policy: p.generation_policy,
+            target_window: self.target_window.clone(),
             gpu: self.gpu.clone(),
             gpu_storage: self.store.gpu_status(),
             gpu_active: match live {
                 None => "Generación · sin sesión".into(),
+                Some(_) if self.stats.native_passthrough => "Generación · no aplicada".into(),
                 Some(_) if self.stats.generation_fallback.is_some() => "Generación · solo originales".into(),
                 Some(live) if !live.interpolate => "Generación · desactivada".into(),
                 Some(_) => match self.stats.fg_device {
@@ -1208,12 +1323,15 @@ impl App {
                     (None, None) => "Escalado · backend aún no confirmado".into(),
                 },
             },
-            active_mode: if live.is_some() && self.stats.generation_fallback.is_some() {
+            active_mode: if live.is_some() && self.stats.native_passthrough {
+                Some("Sin captura · sin FG · HUD no visible".into())
+            } else if live.is_some() && self.stats.generation_fallback.is_some() {
                 Some("Solo originales (sin FG)".into())
             } else {
                 self.active_launch.map(Launch::label)
             },
             capture_detail,
+            native_passthrough: live.is_some() && self.stats.native_passthrough,
             input: if p.source == SOURCE[1] {
                 if p.resolution == Resolution::HD {
                     ui::Input::Hd
@@ -1288,13 +1406,18 @@ impl App {
             scaling_error: p.scaling_error(),
             hud: p.hud,
             hud_config: p.hud_config,
+            hud_availability: self.meter.availability(),
+            hud_preview: self.hud_preview.clone(),
+            hud_preview_viewport: self.hud_preview_key.map(|key| key.2),
             metrics: METRICS
                 .iter()
                 .enumerate()
                 .map(|(i, label)| ui::Metric {
                     label: (*label).into(),
                     enabled: p.metrics[i],
-                    value: Some(if capture_suspended && matches!(i, 0..=5 | 11) {
+                    value: Some(if live.is_some() && self.stats.native_passthrough && matches!(i, 0..=5 | 11) {
+                        if i == 1 { "0".into() } else { "N/D".into() }
+                    } else if capture_suspended && matches!(i, 0..=5 | 11) {
                         "En pausa".into()
                     } else {
                         self.meter.value(
@@ -1314,6 +1437,9 @@ impl App {
         use ui::Event as E;
         Some(match event {
             E::Primary | E::Escape => {
+                if event == E::Escape && self.target_editable() && self.target_window.open {
+                    return Some(Message::WindowToggle);
+                }
                 if self.removing && event == E::Escape {
                     return Some(Message::Confirm(false));
                 }
@@ -1329,11 +1455,16 @@ impl App {
             E::FocusText(v) => Message::FocusText(v),
             E::Diagnostics(v) => Message::Diagnostics(v),
             E::HudDetails(v) => Message::HudDetails(v),
+            E::HudPreviewDetail(v) => Message::HudPreviewDetail(v),
             E::SaveBaseline => Message::SaveBaseline,
             E::ClearBaseline => Message::ClearBaseline,
             E::ReduceMotion(v) => Message::ReduceMotion(v),
             E::Authorize(v) => Message::Authorize(v),
             E::Preferred(v) => Message::Preferred(v),
+            E::WindowToggle => Message::WindowToggle,
+            E::WindowRefresh => Message::WindowRefresh,
+            E::WindowAutomatic => Message::WindowAutomatic,
+            E::WindowSelected(key) => Message::WindowSelected(key),
             E::GpuRefresh => Message::GpuRefresh,
             E::GpuSelected(choice) => Message::GpuSelected(choice),
             E::Rule(v) => Message::Rule(v),
@@ -1387,6 +1518,7 @@ impl App {
             E::HudScale(v) => Message::HudScale(v),
             E::HudOpacity(v) => Message::HudOpacity(v),
             E::HudMetric(id, v) => Message::HudMetric(id, v),
+            E::HudGraphs(v) => Message::HudGraphs(v),
             E::Metric(i, v) => Message::Metric(i, v),
         })
     }
@@ -1395,9 +1527,74 @@ impl App {
         ui::view(self.ui_snapshot()).map(Message::Panel)
     }
 }
+// A small mock viewport, no game pixels, proportional placement and scale.
+fn hud_preview_handle(preview: hud::Preview, viewport: (u32,u32))
+    -> Option<(iced::widget::image::Handle, iced::widget::image::Handle)>
+{
+    let (vw, vh) = viewport;
+    let r = preview.rect;
+    if vw == 0 || vh == 0 || r.width == 0 || r.height == 0
+        || r.x.checked_add(r.width)? > vw || r.y.checked_add(r.height)? > vh
+        || preview.rgba.len() != (r.width as usize).checked_mul(r.height as usize)?.checked_mul(4)? {
+        return None;
+    }
+    let factor = (480.0 / f64::from(vw)).min(270.0 / f64::from(vh));
+    let w = (f64::from(vw)*factor).round().max(1.0) as u32;
+    let h = (f64::from(vh)*factor).round().max(1.0) as u32;
+    let mut image = Vec::with_capacity((w*h*4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let ox = (u64::from(x)*u64::from(vw)/u64::from(w)) as u32;
+            let oy = (u64::from(y)*u64::from(vh)/u64::from(h)) as u32;
+            let bg = if (x/24 + y/24) % 2 == 0 { 44u16 } else { 51u16 };
+            if ox >= r.x && oy >= r.y && ox < r.x+r.width && oy < r.y+r.height {
+                let i = (((oy-r.y)*r.width + ox-r.x)*4) as usize;
+                let pixel = &preview.rgba[i..i+4];
+                let alpha = u16::from(pixel[3]);
+                for c in &pixel[..3] {
+                    image.push(((u16::from(*c)*alpha+bg*(255-alpha)+127)/255) as u8);
+                }
+            } else { image.extend_from_slice(&[bg as u8;3]); }
+            image.push(255);
+        }
+    }
+    // The close-up is the original panel raster, not a second render.
+    let overview = iced::widget::image::Handle::from_rgba(w,h,image);
+    let detail = iced::widget::image::Handle::from_rgba(r.width,r.height,preview.rgba);
+    Some((overview, detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_cache_only_changes_on_preview_key() {
+        let mut app = App::new();
+        app.update(Message::Tab(ui::Tab::Stats));
+        app.update(Message::HudPreset(hud_layout::Preset::Custom));
+        assert!(app.hud_preview.is_some());
+        let key = app.hud_preview_key;
+        let handle = app.hud_preview.clone();
+        app.refresh_hud_preview();
+        assert_eq!(app.hud_preview_key, key);
+        assert!(app.hud_preview == handle, "cache must reuse both Iced image handles");
+        assert!(app.hud_preview_detail, "the readable detail is visible by default");
+        app.update(Message::HudPreviewDetail(false));
+        assert!(!app.hud_preview_detail);
+        assert!(app.hud_preview == handle, "collapsing detail must not rerender");
+        app.update(Message::HudPreviewDetail(true));
+        assert!(app.hud_preview_detail);
+        assert!(app.hud_preview == handle, "reopening detail must not rerender");
+        app.update(Message::HudMetric(hud_layout::MetricId::Ram, true));
+        assert_ne!(app.hud_preview_key, key);
+        let changed = app.hud_preview_key;
+        app.update(Message::Tab(ui::Tab::Home));
+        assert_eq!(app.hud_preview_key, changed);
+        app.update(Message::HudPreset(hud_layout::Preset::Fps));
+        assert_eq!(app.hud_preview_key, changed);
+        app.update(Message::Tab(ui::Tab::Stats));
+        assert_ne!(app.hud_preview_key, changed);
+    }
     fn app_with_fixture_adapter() -> App {
         let mut app = App::new();
         app.gpu.inventory = gpu_choice::Inventory::ready(
@@ -1412,6 +1609,31 @@ mod tests {
             Vec::new(),
         );
         app
+    }
+
+    #[test]
+    fn window_picker_controller_locked_during_session() {
+        let mut app = App::new();
+        app.update(Message::WindowToggle);
+        assert!(app.target_window.open && app.target_window.refreshing());
+        assert_eq!(
+            app.panel_message(ui::Event::Escape).map(|event| matches!(event, Message::WindowToggle)),
+            Some(true),
+        );
+        app.update(Message::WindowToggle);
+        assert!(!app.target_window.open);
+        // No real X11 or GPU work: set only the session state.
+        app.countdown = Some((Instant::now(), false, false, Plan::native(Resolution::SD)));
+        app.update(Message::WindowToggle);
+        assert!(!app.target_window.open);
+        app.update(Message::Cancel);
+        assert!(app.countdown.is_none());
+        app.update(Message::WindowToggle);
+        assert!(app.target_window.open);
+        app.update(Message::Source(SOURCE[1]));
+        assert!(!app.target_window.open);
+        app.update(Message::WindowToggle);
+        assert!(!app.target_window.open);
     }
 
     #[test]

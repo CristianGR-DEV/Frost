@@ -156,6 +156,8 @@ pub enum Error {
     WorkBudget,
     Unsupported,
     Unavailable,
+    LoaderUnavailable(String),
+    LoaderVersionUnsupported(u32),
     DevicePin(PinError),
     Shader,
     Poisoned,
@@ -165,6 +167,20 @@ impl From<vk::Result> for Error {
     fn from(v: vk::Result) -> Self {
         Self::Vulkan(v)
     }
+}
+
+/// Load Vulkan only when its optional capabilities are requested. The
+/// caller must retain the Entry until its instance and devices are gone.
+fn load_entry() -> Result<Entry, Error> {
+    // SAFETY: ash owns the dynamic library and returns a fallible entry.
+    let entry = unsafe { Entry::load() }
+        .map_err(|reason| Error::LoaderUnavailable(reason.to_string()))?;
+    let version = unsafe { entry.try_enumerate_instance_version() }?
+        .unwrap_or(vk::API_VERSION_1_0);
+    if version < vk::API_VERSION_1_2 {
+        return Err(Error::LoaderVersionUnsupported(version));
+    }
+    Ok(entry)
 }
 
 /// Validated push constants. Gain is in sixteenths from 0 to 16 inclusive.

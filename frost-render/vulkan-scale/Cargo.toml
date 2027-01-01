@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["linked", "std"] }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 
 [dev-dependencies]
 frost-render = { path = ".." }
