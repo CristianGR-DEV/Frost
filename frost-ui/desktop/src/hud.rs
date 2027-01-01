@@ -19,6 +19,7 @@ pub struct System {
     ticks: Option<CpuStat>,
     cpu: Option<f64>,
     ram: Option<u64>,
+    // Contextual unique AMD DRM controller metrics; not the Frost pin.
     gpu: Option<u8>,
     vram: Option<u64>,
     edge: Option<i64>,
@@ -127,13 +128,14 @@ pub struct Meter {
     sampled: bool,
     history: hud_layout::History,
     history_output: Option<Resolution>,
+    availability: hud_layout::Availability,
 }
 impl Meter {
     pub fn new() -> Self {
-        Self {
-            system: System::local(),
-            ..Self::default()
-        }
+        let mut meter = Self { system: System::local(), ..Self::default() };
+        let metrics = meter.layout_metrics(Stats::default());
+        meter.availability.observe(&metrics);
+        meter
     }
     pub fn reset(&mut self) {
         // Frame measurements come from the renderer's rolling snapshot, never
@@ -150,7 +152,10 @@ impl Meter {
             .and_then(|(a, b)| a.busy_percent_since(b));
         self.system = next;
         self.sampled = true;
+        let metrics = self.layout_metrics(Stats::default());
+        self.availability.observe(&metrics);
     }
+    pub fn availability(&self) -> hud_layout::Availability { self.availability }
     pub fn layout_metrics(&self, stats: Stats) -> hud_layout::Metrics {
         use hud_layout::Metrics;
         fn rate(r: frost_frame_stats::rolling::Rate) -> Option<f64> {
@@ -217,12 +222,13 @@ impl Meter {
         stats: Stats,
         state: hud_layout::FrameState,
     ) -> Option<Arc<Panel>> {
-        let spec = hud_layout::layout(
+        let spec = hud_layout::layout_with_availability(
             config,
             &self.layout_metrics(stats),
             &self.history,
             (res.width.into(), res.height.into()),
             state,
+            self.availability(),
         )?;
         Panel::from_layout(spec)
     }
@@ -261,6 +267,58 @@ impl Meter {
     }
 }
 
+/// CPU-only synthetic example using the same rasterizer as the actual overlay.
+/// The caller caches it by configuration, availability and target viewport.
+pub struct Preview {
+    pub rect: hud_layout::Rect,
+    pub rgba: Vec<u8>,
+}
+pub fn preview(config: hud_layout::Config, availability: hud_layout::Availability,
+               viewport: (u32,u32)) -> Option<Preview> {
+    use hud_layout::{Metrics, FrameState, History, MetricId};
+    // Example numbers are deliberately labeled; not hardware measurements.
+    let enabled = |id, n| availability.supports(id).then_some(n);
+    let sample = Metrics {
+        source_fps: Some(30.), real_copied_fps: Some(30.),
+        generated_ready_fps: Some(30.), generated_copied_fps: Some(30.),
+        copied_fps: Some(60.), cpu_percent: Some(36.), ram_gib: Some(6.4),
+        gpu_percent: enabled(MetricId::Gpu, 57.),
+        vram_gib: enabled(MetricId::Vram, 1.8),
+        cpu_temp_c: enabled(MetricId::CpuTemp, 53.),
+        gpu_temp_c: enabled(MetricId::GpuTemp, 58.),
+        gpu_hotspot_c: enabled(MetricId::GpuHotspot, 68.),
+        copy_p50_ms: Some(3.2), copy_p95_ms: Some(4.5),
+        gpu_p50_ms: Some(6.1), frame_p50_ms: Some(16.7),
+        frame_p95_ms: Some(17.2), drops: Some(0), backlog: Some(1),
+        ..Default::default()
+    };
+    let mut history = History::default();
+    if config.preset.metrics(config.custom).graphs() {
+        for i in 0..hud_layout::MAX_HISTORY {
+            let wave = (i as f64 * 0.18).sin() * 2.;
+            history.push(&Metrics {
+                source_fps: Some(30. + wave),
+                copied_fps: Some(60. + wave),
+                frame_p50_ms: Some(16.7 - wave * 0.3),
+                ..sample
+            }, FrameState::Live);
+        }
+    }
+    let spec = hud_layout::layout_with_availability(config, &sample, &history,
+        viewport, FrameState::Live, availability)?;
+    let rect = spec.rect;
+    // Keep status identical to real HUD, with Ejemplo clearly outside image.
+    // Avoid painting paused or fictional physical counters.
+    let panel = Panel::from_layout(spec)?;
+    let opacity = u16::from(panel.opacity);
+    let rgba = panel.pixels.chunks_exact(4).flat_map(|p| {
+        // Painter treats alpha as a binary coverage mask. Texture contains
+        // straight (not premultiplied) RGBA and the same panel opacity.
+        [p[2], p[1], p[0], if p[3] == 0 { 0 } else { ((255 * opacity + 50) / 100) as u8 }]
+    }).collect();
+    Some(Preview { rect, rgba })
+}
+
 pub type Overlay = Arc<Mutex<Option<Arc<Panel>>>>;
 const LABELS: [&str; COUNT] = [
     "Fuente/s",
@@ -268,12 +326,12 @@ const LABELS: [&str; COUNT] = [
     "Copias/s X11",
     "Omitidos ses.",
     "Descartes 1s",
-    "GPU p50",
+    hud_layout::FG_GPU_TIME,
     "CPU",
-    "GPU",
+    hud_layout::AMD_DRM_GPU,
     "RAM",
-    "VRAM",
-    "GPU edge",
+    hud_layout::AMD_DRM_VRAM,
+    hud_layout::AMD_DRM_TEMP,
     "Copia p50",
 ];
 pub struct Panel {
@@ -829,6 +887,28 @@ impl Panel {
         })
     }
 
+    /// Inactive standalone HUD raster prototype. Produces only a panel-sized
+    /// little-endian premultiplied ARGB/BGRA buffer, not source/game pixels.
+    /// A future compositor-specific presenter must independently prove an
+    /// ARGB visual, alpha composition, stacking and empty input region.
+    /// No current production caller is allowed to map a new window with it.
+    #[allow(dead_code)]
+    pub(crate) fn standalone_argb(&self, res: Resolution) -> Option<(hud_layout::Rect, Vec<u8>)> {
+        let rect = self.paint_bounds(res)?;
+        // Bound standalone allocations to 2 million pixels (8 MB); reject
+        // without silently cropping the user-selected HUD or screen.
+        if self.width.checked_mul(self.height)? > 2_000_000 { return None; }
+        let mut bgra = Vec::with_capacity(self.pixels.len());
+        for p in self.pixels.chunks_exact(4) {
+            let a = (u16::from(p[3]) * u16::from(self.opacity) + 50) / 100;
+            for &channel in &p[..3] {
+                bgra.push(((u16::from(channel) * a + 127) / 255) as u8);
+            }
+            bgra.push(a as u8);
+        }
+        Some((rect, bgra))
+    }
+
     pub fn paint(&self, res: Resolution, bgrx: &mut [u8]) {
         let Some(rect) = self.paint_bounds(res) else {
             return;
@@ -862,6 +942,32 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn standalone_argb_is_panel_only_premultiplied_and_bounded() {
+        let panel = Panel { x: 8, y: 8, opacity: 50, width: 3, height: 1,
+            pixels: vec![80,160,240,255, 255,128,64,0, 100,200,40,128] };
+        let (rect, bgra) = panel.standalone_argb(Resolution::SD).unwrap();
+        assert_eq!((rect.x,rect.y,rect.width,rect.height),(8,8,3,1));
+        assert_eq!(bgra, [40,80,120,128,0,0,0,0,25,50,10,64]);
+        assert!(panel.standalone_argb(Resolution { width:10,height:9 }).is_none());
+        assert_eq!(panel.pixels[0..4], [80,160,240,255]);
+    }
+
+    #[test]
+    fn preview_is_bounded_rgba_and_uses_panel_opacity() {
+        use hud_layout::{Config, Availability, Position};
+        for position in Position::ALL {
+            let p = preview(Config { position, opacity_percent: 100, ..Default::default() },
+                Availability::default(), (640,360)).unwrap();
+            assert!(p.rect.x+p.rect.width <= 640 && p.rect.y+p.rect.height <= 360);
+            assert_eq!(p.rgba.len(), (p.rect.width*p.rect.height*4) as usize);
+            assert!(p.rgba.chunks_exact(4).any(|p| p[3] == 0));
+            assert!(p.rgba.chunks_exact(4).any(|p| p[3] == 255));
+        }
+        let p = preview(Config { opacity_percent: 82, ..Default::default() },
+            Availability::default(), (640,360)).unwrap();
+        assert!(p.rgba.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 209));
+    }
     #[test]
     fn idle_missing_zero_and_paused() {
         use frost_frame_stats::rolling::{Percentiles, Rate, Snapshot};
@@ -909,6 +1015,8 @@ mod tests {
         assert_eq!(meter.value(5, stats, true, true), "4.5 ms");
         stats.rolling.as_mut().unwrap().source = rate(0);
         assert_eq!(meter.value(0, stats, true, true), "0.0");
+        stats.rolling.as_mut().unwrap().generated_submitted = rate(0);
+        assert_eq!(meter.layout_metrics(stats).generated_copied_fps, Some(0.));
         stats.health = CaptureHealth::UnchangedPassthrough;
         assert_eq!(meter.value(0, stats, true, true), "En pausa");
         assert_eq!(meter.value(7, stats, true, true), "0 %");

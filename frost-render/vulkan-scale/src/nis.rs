@@ -126,12 +126,27 @@ impl NisScaler {
         }
         Ok(Self {
             config,
-            inner: Scaler::new_nis(config, device_index)?,
+            inner: Scaler::new_nis(config, gpu::Selection::FixtureIndex(device_index))?,
+        })
+    }
+    /// Exact pin for isolated GPU fixtures only. NIS remains gated in
+    /// production until its independent image-quality validation.
+    pub fn new_on(config: NisConfig, key: DeviceKey) -> Result<Self, Error> {
+        if !cfg!(test) {
+            return Err(Error::Unsupported);
+        }
+        Ok(Self {
+            config,
+            inner: Scaler::new_nis(config, gpu::Selection::Pinned(key))?,
         })
     }
     pub fn config(&self) -> NisConfig {
         self.config
     }
+    pub fn device_key(&self) -> Option<DeviceKey> {
+        self.inner.device_key()
+    }
+
     pub fn render(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         self.inner.render(input, output)
     }

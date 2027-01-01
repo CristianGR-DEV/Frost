@@ -36,7 +36,10 @@ pub struct StageSnapshot {
     pub scale: StageTiming,
     pub upload: StageTiming,
     pub present: StageTiming,
+    /// Measured admission sample from the actual FG backend, never DRM context.
     pub gpu_busy_percent: Option<u32>,
+    /// Optional unique AMD DRM controller load, only for contextual baseline.
+    pub amd_drm_busy_percent: Option<u32>,
 }
 #[derive(Clone, Copy, Default)]
 struct Counters {
@@ -95,10 +98,26 @@ pub(crate) struct Diagnostics {
     stages: [StageTiming; STAGES],
     cached: Option<StageSnapshot>,
     busy: Option<u32>,
-    busy_path: Option<std::path::PathBuf>,
+    amd_drm_busy_path: Option<std::path::PathBuf>,
+}
+// The legacy AMD DRM controller is contextual only. It may differ from
+// the selected Frost device, including a non-display Vulkan adapter.
+fn drm_context_allowed(stats: &Stats) -> bool {
+    stats.requested_gpu.is_none() && stats.fg_device.is_none() && stats.scaling_device.is_none()
 }
 impl Diagnostics {
     pub(crate) fn new(mode: &'static str, epoch: u64, stats: &Stats) -> Self {
+        Self::new_with_display_busy(mode, epoch, stats, drm_context_allowed(stats))
+    }
+
+    #[cfg(any(feature = "async-x2-experimental", feature = "gpu-scaling-experimental"))]
+    pub(crate) fn new_pinned(mode: &'static str, epoch: u64, stats: &Stats) -> Self {
+        // The worker is authoritative, even if its counter is unavailable.
+        // Never manufacture utilization from a different display adapter.
+        Self::new_with_display_busy(mode, epoch, stats, false)
+    }
+
+    fn new_with_display_busy(mode: &'static str, epoch: u64, stats: &Stats, allow_display_busy: bool) -> Self {
         let enabled = std::env::var("FROST_DIAGNOSTICS").as_deref() == Ok("1");
         let this = Self {
             enabled,
@@ -109,7 +128,7 @@ impl Diagnostics {
             stages: [StageTiming::default(); STAGES],
             cached: None,
             busy: None,
-            busy_path: if enabled {
+            amd_drm_busy_path: if enabled && allow_display_busy {
                 frost_telemetry::Reader("/".into())
                     .amd_display()
                     .map(|bdf| {
@@ -129,6 +148,31 @@ impl Diagnostics {
         }
         this
     }
+    // Test-only: collect the exact existing stage measurements without
+    // interval logging or consulting any GPU device counters.
+    #[cfg(all(test, feature = "shm-capture-experimental"))]
+    pub(crate) fn for_capture_benchmark() -> Self {
+        Self {
+            enabled: true,
+            mode: "capture-benchmark",
+            epoch: 0,
+            began: Instant::now(),
+            counters: Counters::default(),
+            stages: [StageTiming::default(); STAGES],
+            cached: None,
+            busy: None,
+            amd_drm_busy_path: None,
+        }
+    }
+
+    #[cfg(all(test, feature = "shm-capture-experimental"))]
+    pub(crate) fn take_capture_benchmark_sample(&mut self) -> [StageTiming; 3] {
+        let [capture, readback, convert, gpu, scale, upload, present] =
+            std::mem::take(&mut self.stages);
+        assert_eq!([gpu.count, scale.count, upload.count, present.count], [0; 4]);
+        [capture, readback, convert]
+    }
+
     pub(crate) fn begin(&self) -> Option<Instant> {
         self.enabled.then(Instant::now)
     }
@@ -167,18 +211,13 @@ impl Diagnostics {
         let now = Counters::from(s);
         let old = self.counters;
         let [capture, readback, convert, gpu_wall, scale, upload, present] = self.stages;
-        let measured_busy = self.busy.or_else(|| {
-            self.busy_path
-                .as_ref()
-                .and_then(|path| {
-                    std::fs::read_to_string(path)
-                        .ok()?
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
-                })
-                .filter(|&p| p <= 100)
-        });
+        // Scope is explicit: a missing backend sample stays missing. The
+        // contextual AMD DRM reading can never fill the backend counter.
+        let measured_busy = self.busy.filter(|&p| p <= 100);
+        let amd_drm_busy = self.amd_drm_busy_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok())
+            .filter(|&p| p <= 100);
         let snap = StageSnapshot {
             span_ms: span.as_secs_f64() * 1000.,
             capture,
@@ -189,6 +228,7 @@ impl Diagnostics {
             upload,
             present,
             gpu_busy_percent: measured_busy,
+            amd_drm_busy_percent: amd_drm_busy,
         };
         let health = match s.health {
             CaptureHealth::Waiting => "waiting",
@@ -228,7 +268,7 @@ impl Diagnostics {
             concat!(
                 "FROST_DIAG {{\"event\":\"{}\",\"mode\":\"{}\",\"epoch\":{},\"span_ms\":{:.2},\"health\":\"{}\",",
                 "\"capture_samples\":{},\"captured\":{},\"duplicates\":{},\"source_missed\":null,\"generated_ready\":{},\"generated_copied\":{},\"original_copied\":{},\"physical_refresh\":null,",
-                "\"skip_busy\":{},\"skip_cut\":{},\"skip_deadline\":{},\"skip_confidence\":{},\"skip_unknown\":{},\"skip_backlog\":{},\"skip_no_gain\":{},\"skip_latency_budget\":{},\"skip_source_rate\":{},\"skip_budget_unknown\":{},\"dropped_original\":{},\"dropped_generated\":{},\"backlog\":{},\"gpu_busy_percent\":{},\"gpu_dispatch_sum_ms\":{:.3},",
+                "\"skip_busy\":{},\"skip_cut\":{},\"skip_deadline\":{},\"skip_confidence\":{},\"skip_unknown\":{},\"skip_backlog\":{},\"skip_no_gain\":{},\"skip_latency_budget\":{},\"skip_source_rate\":{},\"skip_budget_unknown\":{},\"dropped_original\":{},\"dropped_generated\":{},\"backlog\":{},\"gpu_busy_percent\":{},\"amd_drm_busy_percent\":{},\"gpu_dispatch_sum_ms\":{:.3},",
                 "\"baseline_copies_fps\":{},\"processed_copies_fps\":{},\"calibrating_baseline\":{},\"capture_to_copy_p95_ms\":{},\"budget_reason\":{},\"budget_advice\":{},\"budget_dispatched\":{},\"budget_completed\":{},",
                 "\"capture\":{},\"readback\":{},\"convert\":{},\"gpu_wall\":{},\"scale\":{},\"upload\":{},\"present\":{}}}"
             ),
@@ -257,6 +297,7 @@ impl Diagnostics {
             delta(now.dropped_generated, old.dropped_generated),
             num(backlog),
             num(measured_busy),
+            num(amd_drm_busy),
             (now.gpu_ms - old.gpu_ms).max(0.),
             rate(s.baseline_fps),
             rate(s.processed_copy_fps),
@@ -274,6 +315,21 @@ impl Diagnostics {
             fmt(upload),
             fmt(present)
         );
+        if let Some(lookahead) = s.pilot_lookahead {
+            let baseline = s.baseline_original_latency_p95.map(|v| v.as_secs_f64() * 1000.);
+            let processed = s.processed_original_latency_p95.map(|v| v.as_secs_f64() * 1000.);
+            eprintln!(
+                "FROST_ASYNC_X2_METRICS {{\"epoch\":{},\"configured_lookahead_ms\":{:.3},\"baseline_original_p95_ms\":{},\"processed_original_p95_ms\":{},\"additional_original_p95_ms\":{},\"absolute_copy_p95_ms\":{},\"baseline_copies_fps\":{},\"processed_copies_fps\":{},\"physical_presented\":null}}",
+                self.epoch,
+                lookahead.as_secs_f64() * 1000.,
+                rate(baseline),
+                rate(processed),
+                rate(baseline.zip(processed).map(|(a,b)| b-a)),
+                rate(latency),
+                rate(s.baseline_fps),
+                rate(s.processed_copy_fps)
+            );
+        }
         self.began = Instant::now();
         self.counters = now;
         self.stages = [StageTiming::default(); STAGES];
@@ -298,6 +354,10 @@ pub(crate) struct Pacer {
     copy_pos: usize,
     copy: Option<Duration>,
     capture: Option<Duration>,
+    #[cfg(feature = "async-x2-experimental")]
+    capture_samples: [Duration; 8],
+    #[cfg(feature = "async-x2-experimental")]
+    capture_pos: usize,
 }
 impl Pacer {
     fn ema(old: Option<Duration>, sample: Duration) -> Duration {
@@ -356,6 +416,19 @@ impl Pacer {
     }
     pub(crate) fn sampled(&mut self, duration: Duration) {
         self.capture = Some(Self::ema(self.capture, duration));
+        #[cfg(feature = "async-x2-experimental")]
+        {
+            self.capture_samples[self.capture_pos % 8] = duration;
+            self.capture_pos = self.capture_pos.wrapping_add(1);
+        }
+    }
+    #[cfg(feature = "async-x2-experimental")]
+    pub(crate) fn copy_worst(&self) -> Option<Duration> {
+        self.copy_samples.iter().copied().max().filter(|d| !d.is_zero())
+    }
+    #[cfg(feature = "async-x2-experimental")]
+    pub(crate) fn capture_worst(&self) -> Option<Duration> {
+        self.capture_samples.iter().copied().max().filter(|d| !d.is_zero())
     }
     pub(crate) fn period(&self) -> Duration {
         self.period.unwrap_or(Duration::ZERO)
@@ -412,6 +485,54 @@ mod tests {
     use super::*;
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+    #[test]
+    fn pinned_or_opened_backend_never_enables_drm_context() {
+        let key = frost_vulkan_demo::adapters::DeviceKey {
+            device_uuid: [1; 16],
+            driver_uuid: [2; 16],
+        };
+        assert!(drm_context_allowed(&Stats::default()));
+        for stats in [
+            Stats { requested_gpu: Some(key), ..Stats::default() },
+            Stats { fg_device: Some(key), ..Stats::default() },
+            Stats { scaling_device: Some(key), ..Stats::default() },
+        ] {
+            assert!(!drm_context_allowed(&stats));
+        }
+    }
+    #[test]
+    fn drm_load_never_fills_missing_actual_admission_counter() {
+        let path = std::env::temp_dir().join(format!("frost-diag-context-{}", std::process::id()));
+        std::fs::write(&path, "73").unwrap();
+        let stats = Stats::default();
+        let mut diag = Diagnostics {
+            enabled: true,
+            mode: "test",
+            epoch: 0,
+            began: Instant::now(),
+            counters: Counters::default(),
+            stages: [StageTiming::default(); STAGES],
+            cached: None,
+            busy: None,
+            amd_drm_busy_path: Some(path.clone()),
+        };
+        let report = diag.sample(&stats, true).unwrap();
+        assert_eq!(report.gpu_busy_percent, None);
+        assert_eq!(report.amd_drm_busy_percent, Some(73));
+        diag.busy(Some(0));
+        let report = diag.sample(&stats, true).unwrap();
+        assert_eq!(report.gpu_busy_percent, Some(0));
+        assert_eq!(report.amd_drm_busy_percent, Some(73));
+        diag.busy(Some(101));
+        let report = diag.sample(&stats, true).unwrap();
+        assert_eq!(report.gpu_busy_percent, None);
+        assert_eq!(report.amd_drm_busy_percent, Some(73));
+        diag.amd_drm_busy_path = None;
+        let report = diag.sample(&stats, true).unwrap();
+        assert_eq!(report.gpu_busy_percent, None);
+        assert_eq!(report.amd_drm_busy_percent, None);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn source_budget_drops_generation_not_original() {

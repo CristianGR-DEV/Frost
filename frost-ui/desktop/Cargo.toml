@@ -9,18 +9,26 @@ publish = false
 
 [features]
 large-output-experimental = ["dep:frost-vulkan-interop", "x11rb/randr"]
+async-x2-experimental = ["large-output-experimental"]
+shm-capture-experimental = ["dep:rustix", "x11rb/shm"]
+native-flow-capture-experimental = []
+native-pair-worker-experimental = ["native-flow-capture-experimental", "frost-vulkan-demo/native-pair-experimental"]
+
+gpu-scaling-experimental = ["large-output-experimental", "dep:frost-vulkan-scale"]
 
 [dependencies]
 ab_glyph = "0.2"
 iced_graphics = { version = "=0.14.0", default-features = false, features = ["fira-sans"] }
 frost-vulkan-interop = { path = "../../frost-render/vulkan-interop", optional = true }
+frost-vulkan-scale = { path = "../../frost-render/vulkan-scale", optional = true }
 frost-vulkan-demo = { path = "../../frost-render/vulkan-demo" }
 frost-render = { path = "../../frost-render" }
 x11rb = { version = "0.13", features = ["composite", "shape"] }
+rustix = { version = "1", optional = true, default-features = false, features = ["std", "fs", "mm", "net"] }
 frost-ui = { path = ".." }
 frost-telemetry = { path = "../../frost-telemetry" }
 frost-frame-stats = { path = "../../frost-frame-stats" }
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "fira-sans"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "fira-sans", "image-without-codecs"] }
 
 [profile.release]
 opt-level = 2

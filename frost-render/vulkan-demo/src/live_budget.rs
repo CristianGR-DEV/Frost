@@ -7,7 +7,17 @@ use std::time::{Duration, Instant};
 pub enum LiveBudgetMode {
     ConserveSource,
     MaximizeDelivered,
+    /// Explicit policy only; no device admission or UI path enables it yet.
+    MaximizeDeliveredWithoutCounter,
 }
+
+/// Missing utilization is not zero utilization, and neither is a bad reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusySample {
+    Measured(u32),
+    Unavailable,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LiveBudgetConfig {
     pub mode: LiveBudgetMode,
@@ -63,6 +73,19 @@ impl LiveBudgetConfig {
             ..Self::conservative()
         }
     }
+    /// Experimental policy seam only. Caller must supply the latency limit
+    /// appropriate to the target cadence; this does not enable any GPU path.
+    pub fn maximize_delivered_without_counter(maximum_latency_p95: Duration) -> Self {
+        Self {
+            mode: LiveBudgetMode::MaximizeDeliveredWithoutCounter,
+            max_backlog: 1,
+            minimum_gain_percent: 20,
+            maximum_latency_p95,
+            trial_frames: 120,
+            ..Self::maximize_delivered()
+        }
+    }
+
     fn validate(self) -> Result<(), &'static str> {
         if self.soft_busy_percent == 0
             || self.soft_busy_percent > self.recover_busy_percent
@@ -80,6 +103,8 @@ impl LiveBudgetConfig {
             || !(1..=4).contains(&self.calibration_frames)
             || !(1..=120).contains(&self.trial_frames)
             || !(1..=240).contains(&self.retry_gap)
+            || (self.mode == LiveBudgetMode::MaximizeDeliveredWithoutCounter
+                && (self.max_backlog != 1 || self.minimum_gain_percent < 20))
         {
             return Err("invalid live budget configuration");
         }
@@ -236,6 +261,12 @@ impl LiveBudgetPolicy {
     pub fn report(&self) -> LiveBudgetReport {
         self.report
     }
+    /// The GPU opening and explicit policy must both opt in. Legacy
+    /// openings never treat a missing counter as permission to dispatch.
+    pub(crate) fn allows_unavailable_counter(&self) -> bool {
+        self.config.mode == LiveBudgetMode::MaximizeDeliveredWithoutCounter
+    }
+
     pub fn reset(&mut self) {
         *self = Self::new(self.config).expect("validated config");
     }
@@ -245,6 +276,13 @@ impl LiveBudgetPolicy {
     pub(crate) fn busy(&mut self, busy: u32) {
         self.report.busy_percent = Some(busy);
     }
+    /// A failed authoritative sample is not a reading. In particular do not
+    /// retain a stale prepare-stage percentage after recheck read failure.
+    pub(crate) fn counter_failed(&mut self) -> SkipReason {
+        self.report.busy_percent = None;
+        self.reject(SkipReason::BudgetUnavailable)
+    }
+
     pub(crate) fn reject(&mut self, reason: SkipReason) -> SkipReason {
         self.report.reason = Some(reason);
         self.report.advice = match reason {
@@ -282,11 +320,12 @@ impl LiveBudgetPolicy {
         }
     }
     fn load(&mut self, busy: u32, stage: Stage) -> Result<(), SkipReason> {
-        self.busy(busy);
         if busy > 100 {
+            self.report.busy_percent = None;
             return Err(self.reject(SkipReason::BudgetUnavailable));
         }
-        if self.config.mode == LiveBudgetMode::MaximizeDelivered {
+        self.busy(busy);
+        if self.config.mode != LiveBudgetMode::ConserveSource {
             return Ok(());
         }
         if busy >= u32::from(self.config.hard_busy_percent) {
@@ -311,9 +350,40 @@ impl LiveBudgetPolicy {
         }
         Ok(())
     }
+    /// Unknown utilization increases the margin, never the reported load.
+    /// Keep a single source of margin logic for prepare and dispatch.
+    fn load_margin(&mut self, sample: BusySample, stage: Stage) -> Result<u128, SkipReason> {
+        let busy = match sample {
+            BusySample::Measured(busy) => busy,
+            BusySample::Unavailable => {
+                self.report.busy_percent = None;
+                return if self.config.mode == LiveBudgetMode::MaximizeDeliveredWithoutCounter {
+                    Ok(125)
+                } else {
+                    Err(self.reject(SkipReason::BudgetUnavailable))
+                };
+            }
+        };
+        self.load(busy, stage)?;
+        let margin = if self.config.mode != LiveBudgetMode::ConserveSource {
+            if busy >= 90 {
+                110
+            } else {
+                100
+            }
+        } else if busy >= 75 {
+            150
+        } else if busy >= u32::from(self.config.soft_busy_percent) {
+            125
+        } else {
+            100
+        };
+        Ok(margin)
+    }
+
     fn approval(
         &mut self,
-        busy: u32,
+        margin: u128,
         remaining: Duration,
         inputs: BudgetInputs,
     ) -> Result<Approval, SkipReason> {
@@ -329,25 +399,10 @@ impl LiveBudgetPolicy {
         let cost = match inputs.estimated {
             Some(cost) if cost.valid() => cost,
             Some(_) => return Err(self.reject(SkipReason::BudgetUnavailable)),
-            None if self.config.mode == LiveBudgetMode::MaximizeDelivered => {
+            None if self.config.mode != LiveBudgetMode::ConserveSource => {
                 CostEstimate::calibration()
             }
             None => return Err(self.reject(SkipReason::BudgetUnavailable)),
-        };
-        // Aggregate load is only a risk margin in maximize mode, never a hard
-        // denial. Deadline, actual fence and observed net gain bound it.
-        let margin = if self.config.mode == LiveBudgetMode::MaximizeDelivered {
-            if busy >= 90 {
-                110
-            } else {
-                100
-            }
-        } else if busy >= 75 {
-            150
-        } else if busy >= u32::from(self.config.soft_busy_percent) {
-            125
-        } else {
-            100
         };
         let approved = Approval {
             cost,
@@ -363,7 +418,7 @@ impl LiveBudgetPolicy {
         Ok(approved)
     }
     fn evidence(&mut self, inputs: BudgetInputs) -> Result<(), SkipReason> {
-        if self.config.mode != LiveBudgetMode::MaximizeDelivered {
+        if self.config.mode == LiveBudgetMode::ConserveSource {
             return Ok(());
         }
         let baseline = inputs
@@ -447,8 +502,19 @@ impl LiveBudgetPolicy {
         remaining: Duration,
         inputs: BudgetInputs,
     ) -> Result<Approval, SkipReason> {
-        self.load(busy, Stage::Prepare)?;
-        let approval = self.approval(busy, remaining, inputs)?;
+        self.begin_sample(BusySample::Measured(busy), remaining, inputs)
+    }
+
+    /// The caller must distinguish unavailable from malformed/untrusted data.
+    /// Kept separate from the existing numeric API until opening is verified.
+    pub(crate) fn begin_sample(
+        &mut self,
+        sample: BusySample,
+        remaining: Duration,
+        inputs: BudgetInputs,
+    ) -> Result<Approval, SkipReason> {
+        let margin = self.load_margin(sample, Stage::Prepare)?;
+        let approval = self.approval(margin, remaining, inputs)?;
         if self.overrun_cooldown > 0 {
             self.overrun_cooldown -= 1;
             return Err(self.reject(SkipReason::Deadline));
@@ -460,24 +526,20 @@ impl LiveBudgetPolicy {
         &mut self,
         busy: u32,
         remaining: Duration,
+        approved: Approval,
+    ) -> Result<Approval, SkipReason> {
+        self.recheck_sample(BusySample::Measured(busy), remaining, approved)
+    }
+
+    pub(crate) fn recheck_sample(
+        &mut self,
+        sample: BusySample,
+        remaining: Duration,
         mut approved: Approval,
     ) -> Result<Approval, SkipReason> {
-        self.load(busy, Stage::Dispatch)?;
-        // More pressure arrived since the first decision. Never reduce an
-        // already reserved safety margin, even if the second load is lower.
-        let margin = if self.config.mode == LiveBudgetMode::MaximizeDelivered {
-            if busy >= 90 {
-                110
-            } else {
-                100
-            }
-        } else if busy >= 75 {
-            150
-        } else if busy >= u32::from(self.config.soft_busy_percent) {
-            125
-        } else {
-            100
-        };
+        let margin = self.load_margin(sample, Stage::Dispatch)?;
+        // Never reduce the already reserved margin, including after a
+        // missing sample is followed by a valid measurement.
         approved.margin = approved.margin.max(margin);
         if approved.need(Stage::Dispatch) > remaining.as_nanos() {
             return Err(self.reject(SkipReason::Deadline));
@@ -767,6 +829,162 @@ mod tests {
             Err(SkipReason::BudgetUnavailable)
         ));
     }
+    #[test]
+    fn missing_busy_is_only_permitted_by_explicit_policy() {
+        for config in [
+            LiveBudgetConfig::conservative(),
+            LiveBudgetConfig::maximize_delivered(),
+        ] {
+            let mut p = LiveBudgetPolicy::new(config).unwrap();
+            assert!(matches!(
+                p.begin_sample(BusySample::Unavailable, ms(20), measured()),
+                Err(SkipReason::BudgetUnavailable)
+            ));
+            assert_eq!(p.report().busy_percent, None);
+            p.start_call();
+            let a = p.begin(30, ms(20), measured()).unwrap();
+            assert!(matches!(
+                p.recheck_sample(BusySample::Unavailable, ms(20), a),
+                Err(SkipReason::BudgetUnavailable)
+            ));
+            assert_eq!(p.report().busy_percent, None);
+        }
+
+        let mut p =
+            LiveBudgetPolicy::new(LiveBudgetConfig::maximize_delivered_without_counter(ms(34)))
+                .unwrap();
+        let a = p
+            .begin_sample(BusySample::Unavailable, ms(20), measured())
+            .unwrap();
+        assert_eq!(a.margin, 125);
+        assert!(p.report().calibrating);
+        assert_eq!(p.report().busy_percent, None);
+        let b = p
+            .recheck_sample(BusySample::Measured(5), ms(20), a)
+            .unwrap();
+        assert_eq!(b.margin, 125);
+        assert_eq!(p.report().busy_percent, Some(5));
+        assert!(p.recheck_sample(BusySample::Unavailable, ms(20), b).is_ok());
+        assert_eq!(p.report().busy_percent, None);
+        assert!(matches!(
+            p.recheck_sample(BusySample::Measured(101), ms(20), b),
+            Err(SkipReason::BudgetUnavailable)
+        ));
+        assert_eq!(p.report().busy_percent, None);
+        p.start_call();
+        assert!(matches!(
+            p.begin(101, ms(20), measured()),
+            Err(SkipReason::BudgetUnavailable)
+        ));
+        assert_eq!(p.report().busy_percent, None);
+    }
+
+    #[test]
+    fn failed_authoritative_counter_clears_previous_sample() {
+        let mut p = LiveBudgetPolicy::new(
+            LiveBudgetConfig::maximize_delivered_without_counter(ms(34)),
+        ).unwrap();
+        assert!(p.allows_unavailable_counter());
+        assert!(!LiveBudgetPolicy::new(LiveBudgetConfig::maximize_delivered())
+            .unwrap().allows_unavailable_counter());
+        assert!(p.begin(45, ms(20), measured()).is_ok());
+        assert_eq!(p.report().busy_percent, Some(45));
+        assert_eq!(p.counter_failed(), SkipReason::BudgetUnavailable);
+        assert_eq!(p.report().busy_percent, None);
+    }
+
+    #[test]
+    fn unknown_busy_retains_all_budget_guards() {
+        let mut config = LiveBudgetConfig::maximize_delivered_without_counter(ms(34));
+        config.max_backlog = 2;
+        assert!(LiveBudgetPolicy::new(config).is_err());
+        config.max_backlog = 1;
+        config.minimum_gain_percent = 19;
+        assert!(LiveBudgetPolicy::new(config).is_err());
+        config.minimum_gain_percent = 20;
+        let mut p = LiveBudgetPolicy::new(config).unwrap();
+        let mut input = measured();
+        input.backlog = 1;
+        assert!(matches!(
+            p.begin_sample(BusySample::Unavailable, ms(20), input),
+            Err(SkipReason::Backlog)
+        ));
+        input.backlog = 0;
+        input.source_period = Some(ms(70));
+        assert!(matches!(
+            p.begin_sample(BusySample::Unavailable, ms(20), input),
+            Err(SkipReason::SourceRate)
+        ));
+        input = measured();
+        assert!(matches!(
+            p.begin_sample(BusySample::Unavailable, ms(10), input),
+            Err(SkipReason::Deadline)
+        ));
+        let a = p
+            .begin_sample(BusySample::Unavailable, ms(20), input)
+            .unwrap();
+        assert!(matches!(
+            p.recheck_sample(BusySample::Unavailable, ms(8), a),
+            Err(SkipReason::Deadline)
+        ));
+        p.reset();
+        input.delivery = DeliveryEvidence {
+            baseline: Some(rate(1, 50.0, None)),
+            processed: Some(rate(2, 59.0, Some(30))),
+        };
+        assert!(matches!(
+            p.begin_sample(BusySample::Unavailable, ms(20), input),
+            Err(SkipReason::NoNetGain)
+        ));
+        p.reset();
+        input.delivery.processed = Some(rate(3, 80.0, Some(35)));
+        assert!(matches!(
+            p.begin_sample(BusySample::Unavailable, ms(20), input),
+            Err(SkipReason::LatencyBudget)
+        ));
+        p.reset();
+        // Source rate may fall if unique successful delivery truly increases.
+        input.delivery.processed = Some(rate(4, 80.0, Some(30)));
+        assert!(p
+            .begin_sample(BusySample::Unavailable, ms(20), input)
+            .is_ok());
+        assert!(!p.report().calibrating);
+        assert_eq!(p.report().busy_percent, None);
+    }
+
+    #[test]
+    fn unknown_busy_is_not_permission_to_probe_unboundedly() {
+        let mut config = LiveBudgetConfig::maximize_delivered_without_counter(ms(34));
+        config.retry_gap = 2;
+        let mut p = LiveBudgetPolicy::new(config).unwrap();
+        let mut input = measured();
+        input.estimated = None;
+        assert!(p
+            .begin_sample(BusySample::Unavailable, ms(25), input)
+            .is_ok());
+        for _ in 0..2 {
+            assert!(matches!(
+                p.begin_sample(BusySample::Unavailable, ms(25), input),
+                Err(SkipReason::BudgetUnavailable)
+            ));
+        }
+        p.start_call();
+        assert!(p
+            .begin_sample(BusySample::Unavailable, ms(25), input)
+            .is_ok());
+        assert!(p.report().calibrating);
+        p.reset();
+        input.estimated = Some(CostEstimate {
+            total: ms(2),
+            gpu: ms(4),
+            tail: ms(1),
+        });
+        assert!(matches!(
+            p.begin_sample(BusySample::Unavailable, ms(25), input),
+            Err(SkipReason::BudgetUnavailable)
+        ));
+    }
+
     #[test]
     fn useful_output_rejects_resized_cancelled_and_original_ready() {
         let t = Instant::now();

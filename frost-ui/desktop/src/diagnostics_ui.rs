@@ -68,7 +68,11 @@ fn decision(reason: frost_vulkan_demo::gpu::SkipReason) -> &'static str {
 
 pub fn details(stats: Stats, active: bool, suspended: bool) -> Details {
     let pending = |status: &str| Details {
-        status: status.into(),
+        status: if active {
+            stats.generation_fallback.map_or_else(|| status.into(), |reason| {
+                format!("{status} · Sin generación: {reason}. Se mantienen originales y escalado.")
+            })
+        } else { status.into() },
         rows: vec![Row {
             label: "FPS físicos del monitor",
             value: NA.into(),
@@ -124,8 +128,8 @@ pub fn details(stats: Stats, active: bool, suspended: bool) -> Details {
                 "Cola actual",
                 s.backlog.map_or_else(|| NA.into(), |n| n.to_string()),
             ),
-            ("GPU lote · p50", millis(s.gpu_time.p50)),
-            ("GPU lote · p95", millis(s.gpu_time.p95)),
+            ("FG Vulkan · lote p50", millis(s.gpu_time.p50)),
+            ("FG Vulkan · lote p95", millis(s.gpu_time.p95)),
             (
                 "Captura a copia · p50",
                 millis(s.capture_to_submit.samples.p50),
@@ -142,6 +146,11 @@ pub fn details(stats: Stats, active: bool, suspended: bool) -> Details {
         .map(|(label, value)| Row { label, value })
         .collect(),
     };
+    if let Some(reason) = stats.generation_fallback {
+        details.status.push_str(" · Sin generación: ");
+        details.status.push_str(reason);
+        details.status.push_str(". Se mantienen originales y escalado.");
+    }
     if stats.calibrating_baseline {
         details
             .status
@@ -211,11 +220,20 @@ pub fn details(stats: Stats, active: bool, suspended: bool) -> Details {
             .map_or_else(|| NA.into(), |v| format!("{v:.1} copias/s")),
     });
     if let Some(d) = stats.diagnostics {
+        for (label, load) in [
+            ("FG carga de admisión", d.gpu_busy_percent),
+            ("AMD DRM carga contextual", d.amd_drm_busy_percent),
+        ] {
+            details.rows.push(Row {
+                label,
+                value: load.map_or_else(|| NA.into(), |v| format!("{v} %")),
+            });
+        }
         for (label, timing) in [
             ("Captura · media", d.capture),
             ("Lectura · media", d.readback),
             ("Conversión · media", d.convert),
-            ("GPU llamada · media", d.gpu_wall),
+            ("FG llamada Vulkan · media", d.gpu_wall),
             ("Escalado · media", d.scale),
             ("Carga · media", d.upload),
             ("Copia X11 · media", d.present),
@@ -433,7 +451,7 @@ mod tests {
         assert_eq!(value(&d, "Originales copiados/s"), "29.0");
         assert_eq!(value(&d, "Generados copiados/s"), "23.0");
         assert_eq!(value(&d, "Copias X11 totales/s"), "52.0");
-        assert_eq!(value(&d, "GPU lote · p50"), "4.5 ms");
+        assert_eq!(value(&d, "FG Vulkan · lote p50"), "4.5 ms");
         assert_eq!(value(&d, "Captura a copia · p95"), "28.0 ms");
         assert_eq!(value(&d, "FPS físicos del monitor"), "N/D");
         assert_eq!(value(&d, "Presentaciones confirmadas/s"), "N/D");

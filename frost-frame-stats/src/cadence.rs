@@ -87,6 +87,7 @@ pub struct Planner {
     phase: Option<u128>,
     refresh: (u128, u128),
     enabled: bool,
+    delayed_originals_only: bool,
     recent: VecDeque<Duration>,
     queue: VecDeque<Slot>,
     counts: Counts,
@@ -115,6 +116,7 @@ impl Planner {
             phase: None,
             refresh: (cfg.refresh_hz as u128, 1),
             enabled: true,
+            delayed_originals_only: false,
             recent: VecDeque::new(),
             queue: VecDeque::new(),
             counts: Counts::default(),
@@ -178,6 +180,47 @@ impl Planner {
             self.pause();
             self.enabled = enabled;
         }
+    }
+
+    /// Matched delayed-original baseline for an explicit experiment. Keep
+    /// the identical lookahead and owner cadence, but never schedule new
+    /// synthetic turns. Switching preserves already queued originals.
+    /// This is deliberately separate from Off (immediate originals).
+    pub fn set_delayed_originals_only(&mut self, only: bool) {
+        self.delayed_originals_only = only;
+        if only {
+            // Retire only synthetic reservations. Originals and source time
+            // remain untouched, including a capture at the transition.
+            for index in (0..self.queue.len()).rev() {
+                if self.queue[index].kind == Kind::Generated {
+                    self.retract(index);
+                }
+            }
+        }
+    }
+
+    /// Earliest planned original deadline, including the fallback release
+    /// of the newest source even before its next neighbour has arrived.
+    /// This is a conservative planning deadline, not actual display feedback.
+    pub fn next_original_deadline(&self) -> Option<Duration> {
+        let queued = self.queue.iter().find(|slot| slot.kind == Kind::Real).map(|s| s.due);
+        let release = self.pending_original_sample()
+            .and_then(|(_, sample)| sample.checked_add(self.cfg.delay));
+        match (queued, release) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn pending_original_sample(&self) -> Option<(Duration, Duration)> {
+        let a = self.previous?;
+        if self.released {
+            return None;
+        }
+        let (n, _) = self.rate();
+        let offset = self.phase.map_or(0, |tick| (tick / n).saturating_sub(a.as_nanos()));
+        let sample = a.checked_add(Duration::from_nanos(u64::try_from(offset).ok()?))?;
+        Some((a, sample))
     }
 
     fn rate(&self) -> (u128, u128) {
@@ -278,6 +321,9 @@ impl Planner {
     }
 
     fn schedule(&mut self, left: Duration, right: Duration, sample: Duration, kind: Kind) {
+        if self.delayed_originals_only && kind == Kind::Generated {
+            return; // No generated slot was planned, reserved or dropped.
+        }
         let due = if self.enabled {
             sample + self.cfg.delay
         } else {
@@ -382,18 +428,9 @@ impl Planner {
         self.last_poll = Some(now);
         // Sin B disponible, liberar A una vez al vencer su retardo.
         // Si hay una rejilla adaptativa, respetar su próximo turno.
-        if let Some(a) = self.previous {
-            let (n, _) = self.rate();
-            let offset = self
-                .phase
-                .map_or(0, |tick| (tick / n).saturating_sub(a.as_nanos()));
-            let sample = a.checked_add(Duration::from_nanos(offset as u64));
-            if !self.released
-                && sample
-                    .and_then(|t| t.checked_add(self.cfg.delay))
-                    .is_some_and(|due| due <= now)
-            {
-                self.schedule(a, a, sample.unwrap(), Kind::Real);
+        if let Some((a, sample)) = self.pending_original_sample() {
+            if sample.checked_add(self.cfg.delay).is_some_and(|due| due <= now) {
+                self.schedule(a, a, sample, Kind::Real);
                 self.released = true;
             }
         }
@@ -462,6 +499,39 @@ mod tests {
             }
         }
         assert_eq!(p.counts().dropped, 0);
+    }
+
+    #[test]
+    fn matched_baseline_keeps_delay_and_originals_across_transition() {
+        let mut p = Planner::new(Config {
+            mode: Mode::X2, refresh_hz: 60, min_source_fps: 20,
+            delay: ms(50), capacity: 24,
+        }).unwrap();
+        p.set_delayed_originals_only(true);
+        assert!(p.push(ms(0), false));
+        assert_eq!(p.next_original_deadline(), Some(ms(50)));
+        assert!(p.push(ms(40), false));
+        assert_eq!(p.counts().planned_generated, 0);
+        assert!(p.poll(ms(49)).is_none());
+        let a = p.poll(ms(50)).unwrap();
+        assert_eq!(a.kind, Kind::Real);
+        assert_eq!(a.left, ms(0));
+        assert!(p.poll(ms(70)).is_none());
+        assert_eq!(p.next_original_deadline(), Some(ms(90)));
+        // Switch only synthetic scheduling. Original B is still pending.
+        p.set_delayed_originals_only(false);
+        assert!(p.push(ms(80), false));
+        assert_eq!(p.counts().planned_generated, 1);
+        assert_eq!(p.poll(ms(90)).unwrap().left, ms(40));
+        let slot = p.queued().find(|s| s.kind == Kind::Generated).unwrap();
+        assert_eq!(slot.due, ms(110));
+        assert_eq!(p.next_original_deadline(), Some(ms(130)));
+        p.set_delayed_originals_only(true);
+        assert!(p.poll(ms(110)).is_none());
+        assert_eq!(p.poll(ms(130)).unwrap().left, ms(80));
+        assert_eq!(p.drop_counts().queued_real, 0);
+        assert_eq!(p.drop_counts().rejected_real, 0);
+        assert_eq!(p.drop_counts().queued_generated, 1);
     }
 
     #[test]

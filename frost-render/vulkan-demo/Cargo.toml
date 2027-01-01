@@ -6,6 +6,10 @@ publish = false
 
 [workspace]
 
+[features]
+native-pair-experimental = []
+
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["linked", "std"] }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 frost-render = { path = ".." }
+libloading = "=0.8.9"

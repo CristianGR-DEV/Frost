@@ -1,0 +1,91 @@
+name: Linux CPU and SPIR-V
+
+on:
+  push:
+    branches: [integration/laptop]
+  pull_request:
+    branches: [integration/laptop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frost-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci
+      RUSTUP_TOOLCHAIN: "1.101.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config glslc spirv-tools libvulkan-dev \
+            libsystemd-dev libglib2.0-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev libwayland-dev libxkbcommon-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-tools
+          for element in videotestsrc identity capsfilter videoconvertscale appsink; do
+            echo "Checking GStreamer element $element"
+            gst-inspect-1.0 "$element" > /dev/null
+          done
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          cargo -V
+          glslc --version
+          spirv-val --version
+      - name: Fetch five locked dependency graphs
+        run: |
+          for dir in . frost-render/vulkan-{demo,scale,interop} frost-ui/desktop; do
+            cargo fetch --locked --manifest-path "$dir/Cargo.toml"
+          done
+      - name: Build and test CPU workspace
+        run: |
+          cargo build --workspace --release --frozen
+          cargo test --workspace --release --frozen
+      - name: Build and test Vulkan crates without dispatching GPU fixtures
+        run: |
+          for dir in frost-render/vulkan-{demo,scale,interop}; do
+            cargo build --release --frozen --manifest-path "$dir/Cargo.toml"
+            cargo test --release --frozen --manifest-path "$dir/Cargo.toml"
+          done
+      - name: Check all sixteen generated shader variants
+        shell: bash
+        run: |
+          cd "$CARGO_TARGET_DIR/release/build"
+          for shader in {flow,midpoint}{,-confidence}{,-swapped}; do
+            file=$(find . -type f -path "*/out/$shader.spv" -print -quit)
+            test -n "$file"
+            spirv-val --target-env vulkan1.1 "$file"
+          done
+          for shader in midpoint-static-tile{,-confidence}{,-swapped}; do
+            file=$(find . -type f -path "*/out/$shader.spv" -print -quit)
+            test -n "$file"
+            spirv-val --target-env vulkan1.1 "$file"
+          done
+          for shader in scale fsr1 fsr1_packed nis; do
+            file=$(find . -type f -path "*/out/$shader.spv" -print -quit)
+            test -n "$file"
+            spirv-val --target-env vulkan1.2 "$file"
+          done
+      - name: Check native static tile CPU reference
+        run: python3 frost-render/vulkan-demo/tests/static_tile_reference.py
+      - name: Build and test desktop without launching a graphical session
+        working-directory: frost-ui/desktop
+        run: |
+          cargo build --release --frozen
+          cargo test --release --frozen
+      - name: Test combined experimental desktop features without graphical session
+        working-directory: frost-ui/desktop
+        run: |
+          bash -n tests/run-virtual-shm.sh
+          bash -n tests/run-capture-microbench.sh
+          cargo test --release --frozen --features gpu-scaling-experimental,async-x2-experimental,shm-capture-experimental

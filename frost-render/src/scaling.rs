@@ -423,6 +423,44 @@ impl Plan {
         self.rect
     }
 
+    /// Scalar Scale2x with direct BGRX output. No intermediate RGB image.
+    /// As in edge_row, compare entire encoded RGB triples and clamp all borders.
+    pub fn scale2x_bgrx(&self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+        if self.filter != Filter::Scale2x {
+            return Err(Error::RequiresDoubleSize);
+        }
+        if self.sharpness != 0.0 {
+            return Err(Error::Sharpness);
+        }
+        if src.len() != self.input_len || (self.output_len / 3).checked_mul(4) != Some(dst.len()) {
+            return Err(Error::Length);
+        }
+        let w = self.source_stride / 3;
+        let pixel = |i: usize| [src[3 * i], src[3 * i + 1], src[3 * i + 2]];
+        let bgrx = |[r, g, b]: [u8; 3]| [b, g, r, 0];
+        for (y, rows) in dst.chunks_exact_mut(16 * w).enumerate() {
+            let (top, bottom) = rows.split_at_mut(8 * w);
+            let base = y * w;
+            let above = base.saturating_sub(w);
+            let below = (base + w).min(src.len() / 3 - w);
+            let pairs = top.chunks_exact_mut(8).zip(bottom.chunks_exact_mut(8));
+            for (x, (t, b)) in pairs.enumerate() {
+                let c = pixel(base + x);
+                let u = pixel(above + x);
+                let d = pixel(below + x);
+                let l = pixel(base + x.saturating_sub(1));
+                let r = pixel(base + (x + 1).min(w - 1));
+                let edge = u != d && l != r;
+                let select = |side: [u8; 3], neighbor: [u8; 3]| bgrx(if edge && side == neighbor { side } else { c });
+                t[..4].copy_from_slice(&select(u, l));
+                t[4..].copy_from_slice(&select(u, r));
+                b[..4].copy_from_slice(&select(d, l));
+                b[4..].copy_from_slice(&select(d, r));
+            }
+        }
+        Ok(())
+    }
+
     /// Both buffers must be tightly packed row-major RGB8. No allocation.
     pub fn render(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         if src.len() != self.input_len || dst.len() != self.output_len {
@@ -678,6 +716,28 @@ mod tests {
     use super::*;
     use Filter::*;
     use Layout::*;
+
+    #[test]
+    fn direct_scale2x_exhaustive_neighborhoods() {
+        let mut plan = Plan::new((3, 3), (6, 6), Scale2x, Stretch, 0.).unwrap();
+        let mut rgb = [0; 108];
+        let mut direct = [0xff; 144];
+        let mut src = [0; 27];
+        for mask in 0..512 {
+            for (i, p) in src.chunks_exact_mut(3).enumerate() {
+                p.copy_from_slice(if mask & (1 << i) == 0 { &[1, 2, 3] } else { &[254, 9, 0] });
+            }
+            plan.render(&src, &mut rgb).unwrap();
+            plan.scale2x_bgrx(&src, &mut direct).unwrap();
+            for (v, p) in rgb.chunks_exact(3).zip(direct.chunks_exact(4)) {
+                assert_eq!(p, [v[2], v[1], v[0], 0], "mask {mask}");
+            }
+        }
+        assert_eq!(plan.scale2x_bgrx(&src, &mut direct[1..]), Err(Error::Length));
+        assert_eq!(plan.scale2x_bgrx(&src[1..], &mut direct), Err(Error::Length));
+        let sharp = Plan::new((3, 3), (6, 6), Scale2x, Stretch, 0.5).unwrap();
+        assert_eq!(sharp.scale2x_bgrx(&src, &mut direct), Err(Error::Sharpness));
+    }
 
     #[test]
     fn integer_pixels_and_bars() {

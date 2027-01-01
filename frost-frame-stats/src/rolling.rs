@@ -111,6 +111,9 @@ pub struct Snapshot {
     /// order. Not estimated from planned targets. Suppressed for partial feedback.
     pub confirmed_pacing: Pacing,
     pub capture_to_submit: Latency,
+    /// Original-only latency; generated frames have a different source
+    /// timestamp and must not hide a regression in the real capture path.
+    pub real_capture_to_submit: Latency,
     pub capture_to_confirmed: Latency,
 }
 
@@ -452,6 +455,17 @@ impl RollingMetrics {
         }
         out.capture_to_submit.missing = out.submitted.count - self.scratch.len();
         out.capture_to_submit.samples = percentiles(&mut self.scratch, self.submitted.complete());
+        self.scratch.clear();
+        for (at, entry) in &self.submitted.events {
+            if entry.kind == Kind::Real {
+                if let Some(t) = entry.capture {
+                    self.scratch.push(*at - t);
+                }
+            }
+        }
+        out.real_capture_to_submit.missing = out.real_submitted.count - self.scratch.len();
+        out.real_capture_to_submit.samples =
+            percentiles(&mut self.scratch, self.submitted.complete());
         self.scratch.clear();
         for (_, entry) in &self.submitted.events {
             if let (Some(t), Some(ResultState::Feedback(Feedback::Presented(p)))) =

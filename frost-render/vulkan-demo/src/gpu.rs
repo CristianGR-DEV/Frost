@@ -1,4 +1,4 @@
-use crate::live_budget::{LiveBudgetPolicy, LiveBudgetRequest};
+use crate::live_budget::{BusySample, LiveBudgetPolicy, LiveBudgetRequest};
 use crate::{
     adapters::{self, Adapter, DeviceKey},
     capacity::{self, Grid},
@@ -416,7 +416,7 @@ struct PairInput<'a> {
 /// 32x32 RGB samples. Both very different marginal color distributions and
 /// major direct pixel differences must hold. It deliberately skips some
 /// extreme fades/exposure changes, and cannot detect same-palette cuts.
-fn strong_scene_change(a: &[u8], b: &[u8], w: usize, h: usize) -> bool {
+pub(crate) fn strong_scene_change(a: &[u8], b: &[u8], w: usize, h: usize) -> bool {
     let (nx, ny) = (w.min(32), h.min(32));
     let mut histogram_a = [[0usize; 8]; 3];
     let mut histogram_b = [[0usize; 8]; 3];
@@ -485,30 +485,152 @@ fn validate_inputs(a: &[u8], b: &[u8], w: usize, h: usize, r: i32) -> Result<()>
 /// Report 0..=100 for this exact device or an error if unavailable.
 pub type LoadMonitor = fn(DeviceKey) -> std::io::Result<u32>;
 
-// Retain the creating instance and physical handle together for subsequent
-// budget queries. The instance must outlive the logical device.
-struct InstanceOwner(Instance);
+fn load(key: DeviceKey, path: Option<&str>, monitor: Option<LoadMonitor>) -> Result<u32> {
+    let value = match monitor {
+        Some(read) => read(key)?,
+        None => fs::read_to_string(path.ok_or("GPU load monitor unavailable")?)?
+            .trim()
+            .parse::<u32>()?,
+    };
+    if value > 100 {
+        return Err("GPU load reading outside 0..=100".into());
+    }
+    Ok(value)
+}
+
+/// Optional DRM counter only. Absence or a genuinely unsupported/denied read
+/// is explicit; malformed/out-of-range data or other I/O errors are NOT
+/// optional and cannot be reclassified as idle or missing.
+fn optional_drm_load(
+    path: Option<&str>,
+    read: impl FnOnce(&str) -> std::io::Result<String>,
+) -> Result<BusySample> {
+    let Some(path) = path else {
+        return Ok(BusySample::Unavailable);
+    };
+    let raw = match read(path) {
+        Ok(raw) => raw,
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::Unsupported
+        ) => return Ok(BusySample::Unavailable),
+        Err(e) => return Err(e.into()),
+    };
+    let value = raw.trim().parse::<u32>()?;
+    if value > 100 {
+        return Err("GPU load reading outside 0..=100".into());
+    }
+    Ok(BusySample::Measured(value))
+}
+
+#[test]
+fn optional_drm_load_only_accepts_typed_absence() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied, Unsupported, InvalidData, Other};
+    assert_eq!(optional_drm_load(None, |_| panic!("no path")).unwrap(), BusySample::Unavailable);
+    for kind in [NotFound, PermissionDenied, Unsupported] {
+        assert_eq!(optional_drm_load(Some("device"), |_| Err(kind.into())).unwrap(), BusySample::Unavailable);
+    }
+    for kind in [InvalidData, Other] {
+        assert!(optional_drm_load(Some("device"), |_| Err(kind.into())).is_err());
+    }
+    for raw in ["", "busy", "101", "-1"] {
+        assert!(optional_drm_load(Some("device"), |_| Ok(raw.into())).is_err());
+    }
+    for value in [0, 100] {
+        assert_eq!(optional_drm_load(Some("device"), |_| Ok(format!("{value}\n"))).unwrap(), BusySample::Measured(value));
+    }
+}
+
+#[test]
+fn unavailable_counter_is_never_idle() {
+    let key = DeviceKey { device_uuid: [1; 16], driver_uuid: [2; 16] };
+    assert!(load(key, None, None).is_err());
+    assert!(load(key, None, Some(|_| Err(std::io::ErrorKind::NotFound.into()))).is_err());
+    assert!(load(key, None, Some(|_| Ok(101))).is_err());
+    assert_eq!(load(key, None, Some(|k| Ok(k.driver_uuid[0] as u32))).unwrap(), 2);
+    assert_eq!(load(key, None, Some(|_| Ok(0))).unwrap(), 0);
+}
+
+// NVML is opt-in. Keep caller-provided monitors authoritative.
+fn nvml_enabled() -> bool {
+    std::env::var_os("FROST_NVML").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn device_monitor(info: &Adapter, monitor: Option<LoadMonitor>) -> Result<Option<crate::nvml::Monitor>> {
+    if monitor.is_none() && nvml_enabled() {
+        if let Some(pci) = info.nvidia_pci {
+            return Ok(Some(crate::nvml::Monitor::start(info.key, pci)?));
+        }
+    }
+    load(info.key, info.load_path.as_deref(), monitor)?;
+    Ok(None)
+}
+
+/// Only the explicitly bounded no-counter opening may accept absent DRM
+/// telemetry. Caller-supplied monitors and explicitly selected NVML remain
+/// authoritative; their failure is never downgraded.
+fn device_monitor_for_opening(
+    info: &Adapter,
+    monitor: Option<LoadMonitor>,
+    opening: Opening,
+) -> Result<Option<crate::nvml::Monitor>> {
+    if opening.allows_unavailable_counter()
+        && monitor.is_none()
+        && !(nvml_enabled() && info.nvidia_pci.is_some())
+    {
+        optional_drm_load(info.load_path.as_deref(), |path| fs::read_to_string(path))?;
+        Ok(None)
+    } else {
+        device_monitor(info, monitor)
+    }
+}
+
+/// Check the fixed demo buffer and sample the device counter, without creating a logical device.
+pub fn preflight(info: &Adapter) -> Result<()> {
+    info.capacity(MAX_WIDTH as u32, MAX_HEIGHT as u32, MAX_SLOTS as u32, Grid::Native8)?;
+    device_monitor(info, None)?;
+    Ok(())
+}
+
+
+// Own the dynamically loaded entry until the instance (and all logical
+// devices retaining this owner) are destroyed. A function pointer must
+// never outlive the loader library that supplied it.
+struct InstanceOwner {
+    instance: Instance,
+    _entry: Entry,
+}
 impl Drop for InstanceOwner {
     fn drop(&mut self) {
-        unsafe { self.0.destroy_instance(None) }
+        unsafe { self.instance.destroy_instance(None) }
     }
 }
 fn with_instance<T>(f: impl FnOnce(Arc<InstanceOwner>) -> Result<T>) -> Result<T> {
-    let entry = Entry::linked();
+    // SAFETY: ash owns the loaded library; ownership transfers to the
+    // InstanceOwner on success. A missing loader is an ordinary error.
+    let entry = unsafe { Entry::load() }
+        .map_err(|reason| format!("Vulkan loader unavailable: {reason}"))?;
+    let version = unsafe { entry.try_enumerate_instance_version() }?
+        .unwrap_or(vk::API_VERSION_1_0);
+    if version < vk::API_VERSION_1_2 {
+        return Err(format!("Vulkan loader API 1.2 required (reported version {version:#x})").into());
+    }
     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
     unsafe {
         let instance = entry.create_instance(
             &vk::InstanceCreateInfo::default().application_info(&app),
             None,
         )?;
-        f(Arc::new(InstanceOwner(instance)))
+        f(Arc::new(InstanceOwner { instance, _entry: entry }))
     }
 }
 
 /// Compatible devices and diagnostics. Does not allocate a frame buffer.
 pub fn adapters() -> Result<(Vec<Adapter>, Vec<String>)> {
     with_instance(|instance| {
-        let (found, rejected) = unsafe { adapters::discover(&instance.0) }?;
+        let (found, rejected) = unsafe { adapters::discover(&instance.instance) }?;
         Ok((
             found.into_iter().map(|candidate| candidate.info).collect(),
             rejected,
@@ -517,7 +639,11 @@ pub fn adapters() -> Result<(Vec<Adapter>, Vec<String>)> {
 }
 
 pub fn run(test: impl FnOnce(&mut Gpu) -> Result<()>) -> Result<()> {
-    open(Opening::Legacy(None), None, test)
+    match std::env::var_os("FROST_OPTICAL_KEY") {
+        Some(pin) => run_on(pin.to_str().ok_or("invalid FROST_OPTICAL_KEY")?.parse()?, None, test),
+        None if nvml_enabled() => Err("FROST_NVML requires explicit FROST_OPTICAL_KEY".into()),
+        None => open(Opening::Legacy(None), None, test),
+    }
 }
 
 /// Pin one device/driver pair. Never substitute another adapter, even
@@ -542,21 +668,100 @@ pub fn run_on_deferred(
     open(Opening::Deferred(key), monitor, test)
 }
 
+/// Conservative precise reservation, including hardware with no optional
+/// memory-budget extension. Requires explicit adapter identity and preparation.
+/// Does not change the existing device load-monitor admission policy. Frame
+/// storage (including coexistence during growth) never exceeds the old fixed
+/// buffer's logical byte ceiling; the real driver allocation can be smaller
+/// than that ceiling or fail normally.
+pub fn run_on_bounded_deferred(
+    key: DeviceKey,
+    monitor: Option<LoadMonitor>,
+    test: impl FnOnce(&mut Gpu) -> Result<()>,
+) -> Result<()> {
+    open(Opening::BoundedDeferred(key), monitor, test)
+}
+
+/// Dormant, explicit pilot only: pinned device, deferred bounded memory,
+/// one intermediate and at most 720p internal geometry. Rendering is
+/// permitted only via live budget policy which separately opts in to
+/// missing counters. No normal opening, benchmark or desktop caller uses
+/// this API automatically.
+pub fn run_on_bounded_deferred_without_counter(
+    key: DeviceKey,
+    test: impl FnOnce(&mut Gpu) -> Result<()>,
+) -> Result<()> {
+    if key.device_uuid == [0; 16] || key.driver_uuid == [0; 16] {
+        return Err("missing stable GPU/driver identity".into());
+    }
+    open(Opening::BoundedDeferredWithoutCounter(key), None, test)
+}
+
 #[derive(Clone, Copy)]
 enum Opening {
     Legacy(Option<DeviceKey>),
     Deferred(DeviceKey),
+    BoundedDeferred(DeviceKey),
+    BoundedDeferredWithoutCounter(DeviceKey),
 }
 
 impl Opening {
     fn key(self) -> Option<DeviceKey> {
         match self {
             Self::Legacy(key) => key,
-            Self::Deferred(key) => Some(key),
+            Self::Deferred(key)
+            | Self::BoundedDeferred(key)
+            | Self::BoundedDeferredWithoutCounter(key) => Some(key),
         }
     }
 
+    fn allows_unavailable_counter(self) -> bool {
+        matches!(self, Self::BoundedDeferredWithoutCounter(_))
+    }
+
+    fn frame_ceiling(self) -> Option<u64> {
+        matches!(self, Self::BoundedDeferred(_) | Self::BoundedDeferredWithoutCounter(_))
+            .then_some(BYTES)
+    }
+
+    fn check_pilot_geometry(self, width: u32, height: u32, slots: usize) -> Result<()> {
+        if self.allows_unavailable_counter()
+            && (width == 0 || height == 0 || width > 1280 || height > 720 || slots != 1)
+        {
+            return Err("no-counter pilot requires one slot and at most 1280x720 internal".into());
+        }
+        Ok(())
+    }
+
+    fn check_pilot_render(self, live: bool, policy_opt_in: bool) -> Result<()> {
+        if self.allows_unavailable_counter() && (!live || !policy_opt_in) {
+            return Err("no-counter pilot requires explicit live budget policy".into());
+        }
+        Ok(())
+    }
+
+    fn reservation_limits(self, mut limits: capacity::Limits) -> capacity::Limits {
+        if let Some(ceiling) = self.frame_ceiling() {
+            limits.storage_range = limits.storage_range.min(ceiling);
+            limits.max_allocation = limits.max_allocation.min(ceiling);
+        }
+        limits
+    }
+
+    fn ensure_releasable(self, pending: bool) -> Result<()> {
+        if pending {
+            return Err(capacity::Rejection::InFlight.into());
+        }
+        if matches!(self, Self::Legacy(_)) {
+            return Err("idle frame release requires a deferred opening".into());
+        }
+        Ok(())
+    }
+
     fn initial_bytes(self, limits: capacity::Limits, measured: bool) -> Result<Option<u64>> {
+        if self.frame_ceiling().is_some() {
+            return Ok(None);
+        }
         if matches!(self, Self::Deferred(_)) {
             if !measured {
                 return Err("deferred frame storage requires VK_EXT_memory_budget".into());
@@ -583,6 +788,7 @@ impl Opening {
         height: u32,
         slots: usize,
     ) -> Result<()> {
+        self.check_pilot_geometry(width, height, slots)?;
         if matches!(self, Self::Legacy(_))
             && width <= MAX_WIDTH as u32
             && height <= MAX_HEIGHT as u32
@@ -665,6 +871,35 @@ impl PendingFence {
     }
 }
 
+/// A final worker stop occurred while a submitted fence was still pending.
+/// This does not acknowledge, reclaim or release any mapped resources. The
+/// GPU-owning worker must exit (and tear down its device on that thread).
+#[derive(Debug)]
+pub struct LiveWorkerRetirePending;
+
+impl std::fmt::Display for LiveWorkerRetirePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker stopping with an unreclaimed GPU fence")
+    }
+}
+impl std::error::Error for LiveWorkerRetirePending {}
+
+fn reclaim_worker_fence(
+    mut poll: impl FnMut() -> Result<LiveCompletion>,
+    mut final_stop: impl FnMut() -> bool,
+    mut backoff: impl FnMut(),
+) -> Result<()> {
+    loop {
+        match poll()? {
+            LiveCompletion::Idle | LiveCompletion::ReclaimedDiscarded => return Ok(()),
+            LiveCompletion::InFlightDiscarded if final_stop() => {
+                return Err(LiveWorkerRetirePending.into());
+            }
+            LiveCompletion::InFlightDiscarded => backoff(),
+        }
+    }
+}
+
 pub struct Gpu {
     instance: Arc<InstanceOwner>,
     physical: vk::PhysicalDevice,
@@ -675,6 +910,7 @@ pub struct Gpu {
     objects: Handles,
     adapter: Adapter,
     monitor: Option<LoadMonitor>,
+    nvml: Option<crate::nvml::Monitor>,
     live: bool,
     last_limiter_wait: std::time::Duration,
     pending: PendingFence,
@@ -716,20 +952,23 @@ impl Gpu {
     }
 
     fn utilization(&self) -> Result<u32> {
-        let value = if let Some(read) = self.monitor {
-            read(self.adapter.key)?
-        } else {
-            let path = self
-                .adapter
-                .load_path
-                .as_ref()
-                .ok_or("GPU load monitor unavailable")?;
-            fs::read_to_string(path)?.trim().parse::<u32>()?
-        };
-        if value > 100 {
-            return Err("GPU load reading outside 0..=100".into());
+        if let Some(reader) = &self.nvml {
+            return Ok(reader.sample(self.adapter.key, std::time::Instant::now())?.0);
         }
-        Ok(value)
+        load(self.adapter.key, self.adapter.load_path.as_deref(), self.monitor)
+    }
+
+    fn budget_utilization(&self) -> Result<BusySample> {
+        if self.opening.allows_unavailable_counter()
+            && self.nvml.is_none()
+            && self.monitor.is_none()
+        {
+            optional_drm_load(self.adapter.load_path.as_deref(), |path| fs::read_to_string(path))
+        } else {
+            // Existing numeric readers remain strict, with no silent
+            // conversion of explicit monitor failure into missing.
+            self.utilization().map(BusySample::Measured)
+        }
     }
 
     unsafe fn new(
@@ -738,45 +977,26 @@ impl Gpu {
         monitor: Option<LoadMonitor>,
     ) -> Result<Self> {
         let key = opening.key();
-        let instance = &owner.0;
+        let instance = &owner.instance;
         let (mut found, mut rejected) = adapters::discover(instance)?;
         if key.is_none() {
             found.retain(|candidate| {
                 let info = &candidate.info;
-                if info.load_path.is_none() {
-                    rejected.push(format!(
-                        "{}: per-device GPU load counter unavailable",
-                        info.name
-                    ));
-                    return false;
-                }
-                if let Err(reason) = info.capacity(
-                    MAX_WIDTH as u32,
-                    MAX_HEIGHT as u32,
-                    MAX_SLOTS as u32,
-                    Grid::Native8,
-                ) {
+                if let Err(reason) = preflight(info) {
                     rejected.push(format!("{}: {reason}", info.name));
                     return false;
                 }
                 true
             });
         }
-        let index = adapters::select(&found, key, |candidate| {
-            (candidate.info.key, candidate.info.legacy)
-        })
-        .map_err(|why| format!("{why}. Rejections: {}", rejected.join(", ")))?;
+        let index = adapters::select(&found, key, |candidate| candidate.info.key)
+            .map_err(|why| format!("{why}. Rejections: {}", rejected.join(", ")))?;
         let adapters::Candidate { physical, info } = found.swap_remove(index);
-        if info.load_path.is_none() && monitor.is_none() {
-            return Err(format!(
-                "{}: no per-device load counter, supply a LoadMonitor",
-                info.name
-            )
-            .into());
-        }
+        let nvml = device_monitor_for_opening(&info, monitor, opening)
+            .map_err(|e| format!("{} [{}]: load unavailable, FG disabled: {e}", info.name, info.key))?;
         let initial = opening.initial_bytes(info.limits, info.memory_budget_supported)?;
         let family = info.family;
-        println!("{} / {}", info.name, info.driver);
+        println!("{} / {} FROST_OPTICAL_KEY={}", info.name, info.driver, info.key);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
@@ -794,6 +1014,7 @@ impl Gpu {
             device,
             objects: Handles::default(),
             monitor,
+            nvml,
             live: false,
             last_limiter_wait: std::time::Duration::ZERO,
             pending: PendingFence::default(),
@@ -1094,6 +1315,21 @@ impl Gpu {
         Ok(status)
     }
 
+    /// Worker-only drain after every live request, including timeout and
+    /// cancellation. Ok is the ONLY safe acknowledgement: idle or reclaimed
+    /// (late output discarded), never a timed-out fence. A probe error or
+    /// final_stop while pending is fatal to the worker, which must exit
+    /// without acknowledgement and tear down its device on its own thread.
+    /// Epoch/resize cancellation is NOT final_stop: keep draining in that
+    /// case so the same worker can safely process the next epoch.
+    pub fn reclaim_live_on_worker(&mut self, final_stop: impl FnMut() -> bool) -> Result<()> {
+        reclaim_worker_fence(
+            || self.poll_live_completion(),
+            final_stop,
+            || std::thread::sleep(std::time::Duration::from_millis(2)),
+        )
+    }
+
     /// Optional chronological stream: a cached second source may become the
     /// next first source after identity, geometry and exact-byte checks. No
     /// caller buffers are retained; all existing interpolation contracts apply.
@@ -1180,6 +1416,10 @@ impl Gpu {
         // Take metadata before ANY possible error or preflight skip; only a
         // fully verified completed batch can publish fresh reusable metadata.
         let prior = self.cached_source.take();
+        self.opening.check_pilot_render(
+            self.live,
+            budget.as_ref().is_some_and(|run| run.policy.allows_unavailable_counter()),
+        )?;
         let PairInput {
             a,
             b,
@@ -1239,27 +1479,35 @@ impl Gpu {
         }
         let mut approval = None;
         if let Some(run) = budget.as_mut() {
-            let busy = self.utilization()?;
-            run.policy.busy(busy);
+            let Ok(sample) = self.budget_utilization() else {
+                return Ok(skip(run.policy.counter_failed()));
+            };
+            if let BusySample::Measured(busy) = sample {
+                run.policy.busy(busy);
+            }
             // A deadline timeout must NOT release in-use mapped storage.
             // Poll once, without waiting or submitting more work; reclaimed
             // RGB is always discarded instead of crossing a source epoch.
             if self.poll_live_completion()? == LiveCompletion::InFlightDiscarded {
                 return Ok(skip(run.policy.reject(SkipReason::Backlog)));
             }
-            match run.policy.begin(
-                busy,
-                run.request
-                    .deadline
-                    .saturating_duration_since(std::time::Instant::now()),
-                run.request.inputs,
-            ) {
+            let remaining = run.request.deadline
+                .saturating_duration_since(std::time::Instant::now());
+            let decision = match sample {
+                BusySample::Measured(busy) => run.policy.begin(busy, remaining, run.request.inputs),
+                BusySample::Unavailable => run.policy.begin_sample(sample, remaining, run.request.inputs),
+            };
+            match decision {
                 Ok(a) => approval = Some(a),
                 Err(reason) => return Ok(skip(reason)),
             }
         } else {
-            if self.live && self.utilization()? >= 50 {
-                return Ok(skip(SkipReason::DeviceBusy));
+            if self.live {
+                match self.utilization() {
+                    Err(_) => return Ok(skip(SkipReason::BudgetUnavailable)),
+                    Ok(value) if value >= 50 => return Ok(skip(SkipReason::DeviceBusy)),
+                    Ok(_) => {}
+                }
             }
             if self.pending.is_pending() {
                 return Err("previous GPU submission did not complete".into());
@@ -1369,21 +1617,25 @@ impl Gpu {
                 &[],
             );
             d.end_command_buffer(cmd)?;
-            let mut busy = self.utilization()?;
             let uploaded_skip = |reason| SequentialBatch {
                 batch: ConfidenceBatch::skipped(slots, n, reason),
                 upload,
             };
             let wait_ns = if let Some(run) = budget.as_mut() {
+                let sample = match self.budget_utilization() {
+                    Ok(sample) => sample,
+                    Err(_) => return Ok(uploaded_skip(run.policy.counter_failed())),
+                };
                 let remaining = run
                     .request
                     .deadline
                     .saturating_duration_since(std::time::Instant::now());
-                let approved = match run.policy.recheck(
-                    busy,
-                    remaining,
-                    approval.expect("approved before upload"),
-                ) {
+                let prior_approval = approval.expect("approved before upload");
+                let decision = match sample {
+                    BusySample::Measured(busy) => run.policy.recheck(busy, remaining, prior_approval),
+                    BusySample::Unavailable => run.policy.recheck_sample(sample, remaining, prior_approval),
+                };
+                let approved = match decision {
                     Ok(a) => a,
                     Err(reason) => return Ok(uploaded_skip(reason)),
                 };
@@ -1394,6 +1646,12 @@ impl Gpu {
                 }
                 wait.as_nanos().min(u128::from(u64::MAX)) as u64
             } else {
+                // Preserve the established measured legacy path exactly.
+                let mut busy = match self.utilization() {
+                    Ok(value) => value,
+                    Err(_) if self.live => return Ok(uploaded_skip(SkipReason::BudgetUnavailable)),
+                    Err(error) => return Err(error),
+                };
                 let threshold = if self.live { 50 } else { 10 };
                 if self.live && busy >= 50 {
                     return Ok(uploaded_skip(SkipReason::DeviceBusy));
@@ -1675,6 +1933,121 @@ mod deferred_tests {
             };
             assert_eq!(legacy.initial_bytes(large, false).unwrap(), Some(BYTES));
         }
+    }
+
+    #[test]
+    fn bounded_deferred_requires_preparation_without_optional_budget() {
+        let mode = Opening::BoundedDeferred(KEY);
+        assert_eq!(mode.key(), Some(KEY));
+        assert_eq!(mode.initial_bytes(SMALL, false).unwrap(), None);
+        assert_eq!(mode.initial_bytes(SMALL, true).unwrap(), None);
+        assert_eq!(mode.frame_ceiling(), Some(BYTES));
+        assert_eq!(Opening::Deferred(KEY).frame_ceiling(), None);
+        assert_eq!(mode.reservation_limits(SMALL), SMALL);
+        let large = Limits {
+            storage_range: u64::MAX,
+            max_allocation: u64::MAX,
+            coherent_heap_size: u64::MAX,
+            coherent_budget_remaining: None,
+            ..SMALL
+        };
+        let bounded = mode.reservation_limits(large);
+        assert_eq!(bounded.storage_range, BYTES);
+        assert_eq!(bounded.max_allocation, BYTES);
+        assert_eq!(bounded.coherent_heap_size, large.coherent_heap_size);
+        assert_eq!(bounded.coherent_budget_remaining, None);
+        assert!(capacity::plan_reservation(
+            (3840, 2160), 1, Grid::Native8, bounded, 0, false
+        ).is_err());
+        assert!(mode.check_prepared(None, 1280, 720, 1).is_err());
+        assert!(mode.check_prepared(Some((1280, 720, 1)), 1280, 720, 1).is_ok());
+        assert!(mode.check_prepared(Some((1280, 720, 1)), 1280, 720, 2).is_err());
+    }
+
+    #[test]
+    fn no_counter_opening_is_pinned_bounded_and_live_policy_only() {
+        let mode = Opening::BoundedDeferredWithoutCounter(KEY);
+        assert_eq!(mode.key(), Some(KEY));
+        assert!(mode.allows_unavailable_counter());
+        assert_eq!(mode.initial_bytes(SMALL, false).unwrap(), None);
+        assert_eq!(mode.frame_ceiling(), Some(BYTES));
+        assert!(mode.check_pilot_geometry(1280, 720, 1).is_ok());
+        for (w, h, slots) in [(0, 720, 1), (1281, 720, 1), (1280, 721, 1), (1280, 720, 2)] {
+            assert!(mode.check_pilot_geometry(w, h, slots).is_err());
+        }
+        assert!(mode.check_prepared(None, 1280, 720, 1).is_err());
+        assert!(mode.check_prepared(Some((1280, 720, 1)), 1280, 720, 1).is_ok());
+        assert!(mode.check_pilot_render(false, true).is_err());
+        assert!(mode.check_pilot_render(true, false).is_err());
+        assert!(mode.check_pilot_render(true, true).is_ok());
+        for old in [Opening::Deferred(KEY), Opening::BoundedDeferred(KEY), Opening::Legacy(None)] {
+            assert!(!old.allows_unavailable_counter());
+            assert!(old.check_pilot_render(false, false).is_ok());
+            assert!(old.check_pilot_geometry(1920, 1080, 3).is_ok());
+        }
+    }
+
+    #[test]
+    fn worker_reclaim_returns_only_after_safe_completion() {
+        use std::cell::Cell;
+        let probes = Cell::new(0);
+        let backoffs = Cell::new(0);
+        let mut fence = PendingFence::default();
+        reclaim_worker_fence(
+            || fence.poll(|| panic!("idle must not probe")),
+            || false,
+            || panic!("idle must not back off"),
+        ).unwrap();
+        fence.submitted();
+        reclaim_worker_fence(
+            || fence.poll(|| {
+                probes.set(probes.get() + 1);
+                Ok(probes.get() == 3)
+            }),
+            || false,
+            || backoffs.set(backoffs.get() + 1),
+        ).unwrap();
+        assert_eq!(probes.get(), 3);
+        assert_eq!(backoffs.get(), 2);
+        assert!(!fence.is_pending());
+    }
+
+    #[test]
+    fn worker_stop_or_fence_error_does_not_invent_reclamation() {
+        let mut fence = PendingFence::default();
+        fence.submitted();
+        let e = reclaim_worker_fence(
+            || fence.poll(|| Ok(false)),
+            || true,
+            || panic!("final stop must not back off"),
+        ).unwrap_err();
+        assert!(e.downcast_ref::<LiveWorkerRetirePending>().is_some());
+        assert!(fence.is_pending());
+        let e = reclaim_worker_fence(
+            || fence.poll(|| Err(vk::Result::ERROR_DEVICE_LOST.into())),
+            || false,
+            || panic!("lost fence must not back off"),
+        ).unwrap_err();
+        assert_eq!(e.downcast_ref::<vk::Result>(), Some(&vk::Result::ERROR_DEVICE_LOST));
+        assert!(fence.is_pending());
+    }
+
+    #[test]
+    fn idle_release_requires_deferred_and_completed_fence() {
+        for mode in [Opening::Deferred(KEY), Opening::BoundedDeferred(KEY)] {
+            let mut fence = PendingFence::default();
+            assert!(mode.ensure_releasable(fence.is_pending()).is_ok());
+            fence.submitted();
+            assert!(mode.ensure_releasable(fence.is_pending()).is_err());
+            assert_eq!(fence.poll(|| Ok(false)).unwrap(), LiveCompletion::InFlightDiscarded);
+            assert!(mode.ensure_releasable(fence.is_pending()).is_err());
+            assert_eq!(fence.poll(|| Ok(true)).unwrap(), LiveCompletion::ReclaimedDiscarded);
+            assert!(mode.ensure_releasable(fence.is_pending()).is_ok());
+            // release_idle_frames clears the prepared tuple; a subsequent
+            // dispatch must explicitly reserve again.
+            assert!(mode.check_prepared(None, 1280, 720, 1).is_err());
+        }
+        assert!(Opening::Legacy(None).ensure_releasable(false).is_err());
     }
 
     #[test]

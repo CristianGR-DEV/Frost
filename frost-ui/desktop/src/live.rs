@@ -8,7 +8,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod optical_capacity;
 #[path = "rolling_session.rs"]
 pub(crate) mod rolling_session;
-use frost_vulkan_demo::gpu;
+use frost_vulkan_demo::{adapters::DeviceKey, gpu};
 use rolling_session::Tracker;
 use std::{
     sync::{
@@ -30,6 +30,15 @@ pub enum CaptureHealth {
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {
+    /// GUI-selected stable device+driver pin for the current launch.
+    pub requested_gpu: Option<DeviceKey>,
+    /// Exact Vulkan adapter verified on the opened FG device. None when
+    /// opening failed or no device is used; not a claim of generated FPS.
+    pub fg_device: Option<DeviceKey>,
+    /// A selected spatial device is active only after a checked GPU copy.
+    pub scaling_device: Option<DeviceKey>,
+    /// Explicit CPU-equivalent fallback for the spatial pilot.
+    pub scaling_fallback: Option<&'static str>,
     pub output: Option<Resolution>,
     /// Actual pixels entering the generator, not the output dimensions.
     pub processing: Option<Resolution>,
@@ -37,6 +46,11 @@ pub struct Stats {
     pub capture_size: Option<Resolution>,
     pub health: CaptureHealth,
     pub effective_filter: Option<crate::scale::Filter>,
+    /// Explicit originals-only fallback; not a measured game/monitor metric.
+    pub generation_fallback: Option<&'static str>,
+    /// No Frost layer or capture is active: native game is visible after FG retirement.
+    /// No capture/copy/physical FPS sample can be inferred from this state.
+    pub native_passthrough: bool,
     /// Rolling 1s metrics; actual copies are submissions, never scan-out.
     pub rolling: Option<Snapshot>,
     /// Per-stage measurements sampled only when FROST_DIAGNOSTICS=1.
@@ -61,6 +75,10 @@ pub struct Stats {
     pub baseline_fps: Option<f64>,
     pub calibrating_baseline: bool,
     pub processed_copy_fps: Option<f64>,
+    /// Matched delayed-original references used only by the async X2 pilot.
+    pub baseline_original_latency_p95: Option<Duration>,
+    pub processed_original_latency_p95: Option<Duration>,
+    pub pilot_lookahead: Option<Duration>,
     /// Original images captured (not necessarily copied). Legacy mode counts
     /// processed originals, not changes missed between XComposite samples.
     pub captured: u64,
@@ -178,7 +196,11 @@ pub struct Live {
 
 impl Live {
     pub fn start(input: Input, interpolate: bool, verify: bool, plan: Plan) -> Self {
-        Self::spawn(input, interpolate, verify, plan, None)
+        Self::start_on(input, interpolate, verify, plan, None)
+    }
+    pub fn start_on(input: Input, interpolate: bool, verify: bool, plan: Plan,
+        pin: Option<DeviceKey>) -> Self {
+        Self::spawn(input, interpolate, verify, plan, None, pin)
     }
     /// Opt-in, paced same-window generation. Advanced cadence is intentionally
     /// not advertised for Demo/preview; a non-window input is rejected.
@@ -188,6 +210,10 @@ impl Live {
         verify: bool,
         plan: Plan,
     ) -> Result<Self, String> {
+        Self::start_with_on(input, options, verify, plan, None)
+    }
+    pub fn start_with_on(input: Input, options: GenerationOptions, verify: bool,
+        plan: Plan, pin: Option<DeviceKey>) -> Result<Self, String> {
         if options.planner().is_none() {
             return Err("Cadencia o latencia fuera de los límites".into());
         }
@@ -198,11 +224,12 @@ impl Live {
                 return Err("Priorizar copias requiere superposición en una ventana".into());
             }
             if matches!(options.mode, GenerationMode::Off | GenerationMode::X2) {
-                return Ok(Self::start(
+                return Ok(Self::start_on(
                     input,
                     options.mode == GenerationMode::X2,
                     verify,
                     plan,
+                    pin,
                 ));
             }
             return Err("Cadencia avanzada requiere superponer una ventana X11/XWayland".into());
@@ -213,6 +240,7 @@ impl Live {
             verify,
             plan,
             Some(options),
+            pin,
         ))
     }
     fn spawn(
@@ -221,10 +249,11 @@ impl Live {
         verify: bool,
         plan: Plan,
         options: Option<GenerationOptions>,
+        pin: Option<DeviceKey>,
     ) -> Self {
         let res = plan.input;
         let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(Mutex::new(Stats::default()));
+        let stats = Arc::new(Mutex::new(Stats { requested_gpu: pin, ..Stats::default() }));
         let cancel = stop.clone();
         let data = stats.clone();
         let overlay = hud::Overlay::default();
@@ -233,9 +262,9 @@ impl Live {
         let worker = thread::spawn(move || {
             if let Input::Window(target) = input {
                 return if let Some(options) = options {
-                    target.run_with(&cancel, &data, &hud, plan, options)
+                    target.run_with_on(&cancel, &data, &hud, plan, options, pin)
                 } else {
-                    target.run(&cancel, &data, &hud, plan, interpolate)
+                    target.run_on(&cancel, &data, &hud, plan, interpolate, pin)
                 };
             }
 
@@ -299,11 +328,45 @@ impl Live {
                     },
                 )
             };
-            let result = if interpolate {
-                gpu::run(|gpu| {
+            // The attached spatial worker may have retired asynchronously
+            // and still own the GPU. Demo must obey the same process gate.
+            let spatial_busy = {
+                #[cfg(feature = "gpu-scaling-experimental")]
+                { crate::overlay::spatial_gate().busy() }
+                #[cfg(not(feature = "gpu-scaling-experimental"))]
+                { false }
+            };
+            let result = if interpolate && spatial_busy {
+                if verify {
+                    Err("Trabajador de escalado GPU aún retirándose; verificación no disponible".into())
+                } else {
+                    data.lock().unwrap().generation_fallback = Some("Trabajador de escalado GPU aún retirándose");
+                    render(None)
+                }
+            } else if interpolate {
+                // Only recover before playback starts. Do not retry the
+                // callback or mask a failed X2 verification as a success.
+                let mut pending = Some(render);
+                let start = |gpu: &mut gpu::Gpu| {
+                    if pin.is_some_and(|key| gpu.adapter().key != key) {
+                        return Err("Cambió la identidad de la GPU".into());
+                    }
                     gpu.set_live();
-                    render(Some(gpu))
-                })
+                    pending.take().expect("single playback")(Some(gpu))
+                };
+                let result = if let Some(key) = pin {
+                    gpu::run_on(key, None, start)
+                } else {
+                    gpu::run(start)
+                };
+                match (result, pending) {
+                    (Err(reason), Some(originals)) if !verify => {
+                        eprintln!("FG desactivada, se conservan originales y escalado: {reason}");
+                        data.lock().unwrap().generation_fallback = Some("Generación no disponible al abrir Vulkan");
+                        originals(None)
+                    }
+                    (result, _) => result,
+                }
             } else {
                 render(None)
             };
@@ -410,7 +473,13 @@ fn playback(
     let mut preview: Option<windows::Preview> = None;
     let mut previous: Option<(Instant, Vec<u8>)> = None;
     let mut panel: Option<Arc<hud::Panel>> = None;
-    let mut stats = Stats::default();
+    let initial = *shared.lock().unwrap();
+    let mut stats = Stats {
+        requested_gpu: initial.requested_gpu,
+        fg_device: device.as_deref().map(|g| g.adapter().key),
+        generation_fallback: initial.generation_fallback,
+        ..Stats::default()
+    };
     let mut tracker = Tracker::default();
     let mut first = None;
     while !stop.load(Relaxed) {

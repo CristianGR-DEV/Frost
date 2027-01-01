@@ -196,6 +196,45 @@ pub fn plan_reservation(
     Ok(ReservationPlan::Grow(layout))
 }
 
+/// Static ceiling for the deliberately bounded deferred mode. This is a
+/// policy cap on Frost's frame storage, NOT a report of available VRAM.
+/// Count actual aligned old/new allocations regardless of which heap
+/// hosts them. The real per-heap checks still apply separately.
+pub fn check_bounded_peak(
+    new_bytes: u64,
+    old_bytes: u64,
+    ceiling: u64,
+) -> Result<(), Rejection> {
+    let peak = new_bytes
+        .checked_add(old_bytes)
+        .ok_or(Rejection::Overflow)?;
+    if peak > ceiling {
+        return Err(Rejection::AllocationLimit);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_peak_counts_alignment_and_cross_heap_replacements() {
+    const CEILING: u64 = 66_355_456;
+    assert!(check_bounded_peak(9_216_256, 0, CEILING).is_ok());
+    assert!(check_bounded_peak(CEILING, 0, CEILING).is_ok());
+    assert_eq!(
+        check_bounded_peak(CEILING + 1, 0, CEILING),
+        Err(Rejection::AllocationLimit)
+    );
+    assert!(check_bounded_peak(CEILING - 4096, 4096, CEILING).is_ok());
+    assert_eq!(
+        check_bounded_peak(CEILING - 4096, 4097, CEILING),
+        Err(Rejection::AllocationLimit)
+    );
+    assert_eq!(
+        check_bounded_peak(u64::MAX, 1, u64::MAX),
+        Err(Rejection::Overflow)
+    );
+}
+
 /// Without a live budget, at least include known simultaneous allocations
 /// on the same heap. A live remaining budget already excludes the old buffer.
 pub fn check_peak(

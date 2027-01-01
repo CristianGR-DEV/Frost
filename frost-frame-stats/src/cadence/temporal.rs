@@ -45,7 +45,7 @@ impl Planner {
         };
         if slot.kind == Kind::Generated {
             let b = right?;
-            if !self.enabled || b.id == left.id || b.at != slot.right {
+            if !self.enabled || self.delayed_originals_only || b.id == left.id || b.at != slot.right {
                 return None;
             }
             let sample = slot.due.checked_sub(self.cfg.delay)?;

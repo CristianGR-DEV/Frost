@@ -1,6 +1,13 @@
 mod cadence_ui;
 mod capture_status;
 mod diagnostics_ui;
+mod gpu_choice;
+#[cfg(feature = "gpu-scaling-experimental")]
+mod gpu_spatial;
+#[cfg(any(test, feature = "gpu-scaling-experimental"))]
+mod gpu_spatial_worker;
+#[cfg(feature = "gpu-scaling-experimental")]
+mod gpu_spatial_worker_backend;
 mod hotkey;
 mod profile_match;
 mod render_preferences;
@@ -19,6 +26,7 @@ mod portal;
 #[cfg(test)]
 mod stream;
 mod windows;
+mod window_choice;
 use cadence_ui::{Launch, Rate, Selection};
 use iced::{Element, Size, Subscription, Theme};
 use live::{Live, Stats};
@@ -26,6 +34,20 @@ use parity_ui as ui;
 use std::time::{Duration, Instant};
 
 fn main() -> iced::Result {
+    // Read-only physical-adapter discovery, without creating a window or
+    // a logical compute device. Useful for testing the same GUI inventory.
+    if std::env::args().nth(1).as_deref() == Some("--listar-gpu") {
+        let inventory = discover_gpu_inventory();
+        for entry in inventory.entries() {
+            println!("{} | {} | {}", entry.name,
+                entry.kind.unwrap_or("Tipo no disponible"), entry.capabilities.label());
+        }
+        if let Some(detail) = inventory.detail() {
+            eprintln!("{detail}");
+        }
+        println!("Adaptadores elegibles: {}", inventory.entries().len());
+        return Ok(());
+    }
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         std::env::set_var("TOKIO_WORKER_THREADS", "2");
     }
@@ -89,12 +111,12 @@ const METRICS: [&str; 12] = [
     "Copias X11 totales/s",
     "Pares omitidos · sesión",
     "Descartes conocidos · 1 s",
-    "GPU · lote p50",
+    hud_layout::FG_GPU_TIME,
     "CPU",
-    "GPU",
+    hud_layout::AMD_DRM_GPU,
     "RAM",
-    "VRAM",
-    "GPU · temperatura edge",
+    hud_layout::AMD_DRM_VRAM,
+    hud_layout::AMD_DRM_TEMP,
     "Captura a copia · p50",
 ];
 
@@ -201,6 +223,7 @@ struct App {
     diagnostics_open: bool,
     baseline: Option<diagnostics_ui::Baseline>,
     hud_details: bool,
+    hud_preview_detail: bool,
     reduced_motion: bool,
     tab_transition: Option<Instant>,
     transition_progress: f32,
@@ -208,6 +231,7 @@ struct App {
     auto_pending: bool,
     auto_active: bool,
     focus: Option<overlay::Deadline>,
+    target_window: window_choice::State<overlay::WindowIdentity>,
     countdown: Option<(Instant, bool, bool, Plan)>,
     pending_launch: Option<Launch>,
     active_launch: Option<Launch>,
@@ -219,10 +243,14 @@ struct App {
     capture_freshness: capture_status::Freshness,
     error: Option<String>,
     verify: bool,
+    verify_off: bool,
     profiles: Vec<Profile>,
     selected: usize,
     removing: bool,
     meter: hud::Meter,
+    hud_preview_key: Option<(hud_layout::Config, hud_layout::Availability, (u32, u32))>,
+    hud_preview: Option<(iced::widget::image::Handle, iced::widget::image::Handle)>,
+    gpu: gpu_choice::State,
     store: settings::Store,
 }
 #[derive(Debug, Clone)]
@@ -233,6 +261,7 @@ enum Message {
     FocusText(ui::TextField),
     Diagnostics(bool),
     HudDetails(bool),
+    HudPreviewDetail(bool),
     SaveBaseline,
     ClearBaseline,
     ReduceMotion(bool),
@@ -240,6 +269,14 @@ enum Message {
     Shortcut((u64, hotkey::Signal)),
     Authorize(bool),
     Preferred(hotkey::Key),
+    WindowToggle,
+    WindowRefresh,
+    WindowAutomatic,
+    WindowSelected(overlay::WindowIdentity),
+    WindowInventory(window_choice::Inventory<overlay::WindowIdentity>),
+    GpuRefresh,
+    GpuInventory(gpu_choice::Inventory),
+    GpuSelected(gpu_choice::Choice),
     Automatic(bool),
     Rule(profile_match::Rule),
     Panel(ui::Event),
@@ -265,12 +302,163 @@ enum Message {
     HudScale(u16),
     HudOpacity(u8),
     HudMetric(hud_layout::MetricId, bool),
+    HudGraphs(bool),
     Metric(usize, bool),
     Sample(Instant, hud::System),
     Start,
     Cancel,
     Stop,
     Tick(Instant),
+}
+
+// This query creates a Vulkan instance and discovers physical devices,
+// but no logical device, frame storage or queue work. The native worker
+// keeps loader/driver discovery off the event loop, even if a driver stalls.
+fn gpu_discovery_task() -> iced::Task<Message> {
+    iced::Task::perform(
+        async {
+            let (send, receive) = iced::futures::channel::oneshot::channel();
+            let spawn = std::thread::Builder::new()
+                .name("frost-adapter-discovery".into())
+                .spawn(move || {
+                    let inventory = discover_gpu_inventory();
+                    let _ = send.send(inventory);
+                });
+            match spawn {
+                Ok(_) => receive.await.unwrap_or_else(|_| {
+                    gpu_choice::Inventory::Failed("Terminó la consulta Vulkan".into())
+                }),
+                Err(reason) => gpu_choice::Inventory::Failed(reason.to_string()),
+            }
+        },
+        Message::GpuInventory,
+    )
+}
+
+// Query EWMH clients on a native worker. No window activation or capture;
+// a stalled server must not stall Iced's event loop.
+fn window_discovery_task() -> iced::Task<Message> {
+    iced::Task::perform(
+        async {
+            let (send, receive) = iced::futures::channel::oneshot::channel();
+            let spawn = std::thread::Builder::new()
+                .name("frost-window-discovery".into())
+                .spawn(move || {
+                    let inventory = match overlay::list_windows() {
+                        Ok(entries) => window_choice::Inventory::Ready(
+                            entries.into_iter().map(|entry| window_choice::Entry {
+                                key: entry.identity,
+                                label: entry.label,
+                            }).collect(),
+                        ),
+                        Err(reason) => window_choice::Inventory::Failed(reason),
+                    };
+                    let _ = send.send(inventory);
+                });
+            match spawn {
+                Ok(_) => receive.await.unwrap_or_else(|_| {
+                    window_choice::Inventory::Failed("Terminó la consulta de ventanas.".into())
+                }),
+                Err(reason) => window_choice::Inventory::Failed(reason.to_string()),
+            }
+        },
+        Message::WindowInventory,
+    )
+}
+
+// The two discovery APIs have different minimum capabilities. Their
+// results may overlap, but the shared identity is the exact byte pair.
+fn discover_gpu_inventory() -> gpu_choice::Inventory {
+    let (optical, mut rejected, optical_ok) = match frost_vulkan_demo::gpu::adapters() {
+        Ok((adapters, rejected)) => (
+            adapters.into_iter().map(|a| {
+                gpu_choice::AdapterEntry::new(a.key, a.name, a.driver)
+            }).collect::<Vec<_>>(),
+            rejected.into_iter().map(|r| format!("FG: {r}")).collect::<Vec<_>>(),
+            true,
+        ),
+        Err(reason) => (Vec::new(), vec![format!("FG: {reason}")], false),
+    };
+    #[cfg(feature = "gpu-scaling-experimental")]
+    {
+        use frost_vulkan_scale as spatial;
+        // A tiny valid request checks basic kernel/heap requirements only,
+        // not actual geometry, admission, memory use or speed.
+        let config = spatial::Config::new(
+            (8, 8), (16, 16), spatial::Filter::Bilinear, spatial::Layout::Stretch, 0,
+        ).expect("fixed spatial discovery fixture");
+        let (scaling, scaling_ok) = match spatial::enumerate_devices() {
+            Ok(devices) => {
+                let mut entries = Vec::new();
+                for a in devices {
+                    let supported = a.supports_pinned_config(config, config.estimate());
+                    if !supported {
+                        rejected.push(format!("Escalado Vulkan: {} · requisitos no satisfechos", a.name));
+                    }
+                    // Even known-key unsupported observations participate in
+                    // identity ambiguity checks, then are filtered.
+                    if let Some(key) = a.key {
+                        let kind = match a.kind {
+                            spatial::DeviceKind::Integrated => Some("Integrada"),
+                            spatial::DeviceKind::Discrete => Some("Dedicada"),
+                            spatial::DeviceKind::Virtual => Some("Virtual"),
+                            _ => None,
+                        };
+                        entries.push(gpu_choice::AdapterEntry::spatial(
+                            frost_vulkan_demo::adapters::DeviceKey {
+                                device_uuid: key.device_uuid,
+                                driver_uuid: key.driver_uuid,
+                            },
+                            a.name,
+                            kind,
+                            supported,
+                        ));
+                    }
+                }
+                (entries, true)
+            }
+            Err(reason) => {
+                rejected.push(format!("Escalado Vulkan: {reason:?}"));
+                (Vec::new(), false)
+            }
+        };
+        if !optical_ok && !scaling_ok {
+            gpu_choice::Inventory::Failed(rejected.join(" · "))
+        } else {
+            gpu_choice::Inventory::union(optical, scaling, rejected)
+        }
+    }
+    #[cfg(not(feature = "gpu-scaling-experimental"))]
+    {
+        if optical_ok {
+            gpu_choice::Inventory::ready(optical, rejected)
+        } else {
+            gpu_choice::Inventory::Failed(rejected.join(" · "))
+        }
+    }
+}
+
+// One shared preference; the first spatial pilot is deliberately scaling-only
+// with an explicit pin and a supported user-selected filter. Automatic,
+// Demo, CPU-only filters and simultaneous FG retain the established path.
+fn gpu_stage(
+    choice: Option<gpu_choice::Choice>,
+    interpolate: bool,
+    attached: bool,
+    plan: Plan,
+) -> Option<gpu_choice::Stage> {
+    use crate::scale::Filter;
+    if interpolate {
+        Some(gpu_choice::Stage::Optical)
+    } else if cfg!(feature = "gpu-scaling-experimental")
+        && attached
+        && choice != Some(gpu_choice::Choice::Automatic)
+        && matches!(plan.effective_filter(), Filter::Nearest | Filter::Integer | Filter::Bilinear)
+    {
+        Some(gpu_choice::Stage::Spatial)
+    } else {
+        None
+    }
 }
 
 // The overlay supplies advisory metadata only for the already-pinned
@@ -280,6 +468,21 @@ type IdentityReader = fn(&overlay::Target) -> Option<Identity>;
 const IDENTITY_READER: Option<IdentityReader> = Some(overlay::Target::identity);
 
 impl App {
+    fn legacy_gpu_harness(&self) -> bool {
+        if self.verify {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            // Explicit existing isolated fixture harnesses may use the
+            // pre-existing env pin. Normal GUI sessions never use it.
+            matches!(self.gpu.inventory, gpu_choice::Inventory::Unscanned)
+                && (self.player.is_some()
+                    || std::env::var("FROST_VIRTUAL_TEST").as_deref() == Ok("1"))
+        }
+        #[cfg(not(test))]
+        false
+    }
     fn auto_requested(&self) -> bool {
         self.selected == 0 && self.profiles[0].automatic && self.profiles[0].source == SOURCE[0]
     }
@@ -326,6 +529,9 @@ impl App {
             diagnostics_open: false,
             baseline: None,
             hud_details: false,
+            // The overview shows placement, not legible text at ordinary display
+            // resolutions. Show the cached close-up first; users may collapse it.
+            hud_preview_detail: true,
             reduced_motion: false,
             tab_transition: None,
             transition_progress: 1.,
@@ -333,6 +539,7 @@ impl App {
             auto_pending: false,
             auto_active: false,
             focus: None,
+            target_window: Default::default(),
             countdown: None,
             pending_launch: None,
             active_launch: None,
@@ -344,10 +551,14 @@ impl App {
             capture_freshness: Default::default(),
             error: None,
             verify: false,
+            verify_off: false,
             profiles: vec![Profile::new("Global"), demo],
             selected: 0,
             removing: false,
             meter: hud::Meter::new(),
+            hud_preview_key: None,
+            hud_preview: None,
+            gpu: gpu_choice::State::default(),
             store: settings::Store::default(),
         }
     }
@@ -389,8 +600,9 @@ impl App {
     fn boot() -> (Self, iced::Task<Message>) {
         let mut app = Self::new();
         let flag = std::env::args().nth(1);
-        if matches!(flag.as_deref(), Some("--prueba" | "--prueba-720")) {
-            if flag.as_deref() == Some("--prueba-720") {
+        if matches!(flag.as_deref(), Some("--prueba" | "--prueba-720" | "--prueba-720-off")) {
+            app.verify_off = flag.as_deref() == Some("--prueba-720-off");
+            if app.verify_off || flag.as_deref() == Some("--prueba-720") {
                 app.profiles[1].resolution = Resolution::HD;
             }
             app.profiles[1].scale = OFF;
@@ -399,7 +611,7 @@ impl App {
             return (app, iced::Task::done(Message::Start));
         }
         app.load_settings(settings::path());
-        (app, iced::Task::none())
+        (app, iced::Task::done(Message::GpuRefresh))
     }
     fn dispatch(&mut self, message: Message) -> iced::Task<Message> {
         self.update(message);
@@ -410,7 +622,11 @@ impl App {
             if self.stats.source >= 40 {
                 self.update(Message::Stop);
                 let stats = self.stats;
-                assert_eq!(stats.generated + 1, stats.source);
+                if self.verify_off {
+                    assert_eq!(stats.generated, 0);
+                } else {
+                    assert_eq!(stats.generated + 1, stats.source);
+                }
                 assert_eq!(stats.presented, stats.generated + stats.source);
                 println!("Comprobación de salida correcta {stats:?}");
                 return iced::exit();
@@ -419,10 +635,10 @@ impl App {
                 panic!("Captura interrumpida")
             }
         }
-        if let Some(id) = self.native_focus.take() {
-            return iced::widget::operation::focus(id);
-        }
-        iced::Task::none()
+        let scan = self.gpu.take_refresh().then(gpu_discovery_task);
+        let windows = self.target_window.take_refresh().then(window_discovery_task);
+        let focus = self.native_focus.take().map(iced::widget::operation::focus);
+        iced::Task::batch([scan, windows, focus].into_iter().flatten())
     }
     fn subscription(&self) -> Subscription<Message> {
         // Iced's timer stream samples sysfs/procfs independently of playback.
@@ -461,6 +677,13 @@ impl App {
             self.transition_progress = 0.;
         }
     }
+    fn target_editable(&self) -> bool {
+        self.live.is_none()
+            && self.countdown.is_none()
+            && !self.stopping
+            && !self.removing
+            && self.profiles[self.selected].source == SOURCE[0]
+    }
     fn current_baseline(&self) -> Option<diagnostics_ui::Baseline> {
         let live = self.live.as_ref()?;
         diagnostics_ui::baseline(
@@ -498,6 +721,7 @@ impl App {
                 | Message::HudScale(_)
                 | Message::HudOpacity(_)
                 | Message::HudMetric(..)
+                | Message::HudGraphs(_)
                 | Message::Metric(..)
         );
         let publish = matches!(
@@ -508,6 +732,7 @@ impl App {
                 | Message::HudScale(_)
                 | Message::HudOpacity(_)
                 | Message::HudMetric(..)
+                | Message::HudGraphs(_)
                 | Message::Metric(..)
                 | Message::Sample(..)
                 | Message::Select(_)
@@ -523,6 +748,10 @@ impl App {
             self.auto_active = false;
         }
         let automatic = self.auto_requested() && IDENTITY_READER.is_some();
+        let legacy_gpu_harness = self.legacy_gpu_harness();
+        // Window selection is session-local and can never change a pending
+        // or active capture. Refresh completion may arrive after launch.
+        let editable = self.target_editable();
         let p = &mut self.profiles[self.selected];
         match message {
             Message::Tab(tab) => self.set_tab(tab),
@@ -564,6 +793,7 @@ impl App {
             Message::FocusText(field) => self.native_focus = Some(field.id()),
             Message::Diagnostics(open) => self.diagnostics_open = open,
             Message::HudDetails(open) => self.hud_details = open,
+            Message::HudPreviewDetail(open) => self.hud_preview_detail = open,
             Message::SaveBaseline => {
                 if let Some(baseline) = self.current_baseline() {
                     self.baseline = Some(baseline);
@@ -584,6 +814,36 @@ impl App {
                     if self.transition_progress >= 1. {
                         self.tab_transition = None;
                     }
+                }
+            }
+            Message::WindowToggle if editable => self.target_window.toggle(),
+            Message::WindowRefresh if editable => self.target_window.request_refresh(),
+            Message::WindowAutomatic if editable && self.target_window.open => {
+                self.target_window.automatic();
+                self.error = None;
+            }
+            Message::WindowSelected(key) if editable => {
+                if self.target_window.choose(key) {
+                    self.error = None;
+                }
+            }
+            Message::WindowInventory(inventory) => self.target_window.finish_refresh(inventory),
+            Message::WindowToggle | Message::WindowRefresh | Message::WindowAutomatic
+            | Message::WindowSelected(_) => {}
+            Message::GpuRefresh => {
+                if self.live.is_none() && self.countdown.is_none() && !self.stopping {
+                    self.gpu.request_refresh();
+                }
+            }
+            Message::GpuInventory(inventory) => self.gpu.finish_refresh(inventory),
+            Message::GpuSelected(choice) => {
+                if self.live.is_none()
+                    && self.countdown.is_none()
+                    && !self.stopping
+                    && !self.gpu.refreshing()
+                    && self.gpu.choose(choice)
+                {
+                    self.store.save_gpu(choice);
                 }
             }
             Message::Preferred(key) => {
@@ -686,6 +946,9 @@ impl App {
             Message::Source(v) => {
                 p.source = v;
                 p.normalize();
+                if v != SOURCE[0] {
+                    self.target_window.close();
+                }
             }
             Message::Hud(v) => {
                 p.hud = v;
@@ -703,6 +966,7 @@ impl App {
             Message::HudScale(v) => p.hud_config.scale_percent = v.clamp(65, 200),
             Message::HudOpacity(v) => p.hud_config.opacity_percent = v.clamp(20, 100),
             Message::HudMetric(id, v) => p.hud_config.custom.set(id, v),
+            Message::HudGraphs(v) => p.hud_config.custom.set_graphs(v),
             Message::Metric(i, v) => p.metrics[i] = v,
             Message::Sample(now, sample) => {
                 if let Some(live) = &self.live {
@@ -723,7 +987,7 @@ impl App {
                     return;
                 }
                 let launch = if self.verify {
-                    Launch::Legacy { interpolate: true }
+                    Launch::Legacy { interpolate: !self.verify_off }
                 } else {
                     match p.generation_launch() {
                         Ok(launch) => launch,
@@ -733,17 +997,39 @@ impl App {
                         }
                     }
                 };
-                let start = Instant::now();
+                // Automatic profile matching may later pick a CPU-only profile.
+                // Recheck the actual launch after matching at countdown expiry.
                 let demo = self.verify || p.source == SOURCE[1];
+                let plan = p.plan();
+                if !legacy_gpu_harness && !automatic {
+                    if let Some(stage) = gpu_stage(self.gpu.choice, launch.interpolate(), !demo, plan) {
+                        if let Err(reason) = self.gpu.launch_pin_for(stage) {
+                            self.error = Some(reason.into());
+                            return;
+                        }
+                    }
+                }
+                let start = Instant::now();
                 self.auto_pending = automatic && !demo;
-                self.focus = (!demo).then(|| overlay::Deadline::new(start + frost_ui::DELAY));
+                let chosen = self.target_window.selected().map(|entry| entry.key.clone());
+                eprintln!("FROST_LIFECYCLE event=start target={} fg={} hud={} filter={:?} processing={:?}",
+                    if demo { "demo" } else if chosen.is_some() { "explicit" } else { "focused" },
+                    launch.label(), p.hud, plan.effective_filter(), p.processing_percent);
+                self.target_window.close();
+                self.focus = (!demo).then(|| {
+                    if let Some(key) = chosen {
+                        overlay::Deadline::new_with_selected(start + frost_ui::DELAY, Some(key))
+                    } else {
+                        overlay::Deadline::new(start + frost_ui::DELAY)
+                    }
+                });
                 self.stats = Stats::default();
                 self.capture_freshness.reset();
                 self.meter.reset();
                 self.error = None;
                 self.pending_launch = Some(launch);
                 self.active_launch = None;
-                self.countdown = Some((start, demo, launch.interpolate(), p.plan()));
+                self.countdown = Some((start, demo, launch.interpolate(), plan));
             }
             Message::Start => {}
             Message::Cancel | Message::Stop => {
@@ -791,6 +1077,7 @@ impl App {
                             self.focus = None;
                             match result {
                                 Ok(t) => {
+                                    eprintln!("FROST_LIFECYCLE event=bound same_target=true");
                                     if std::mem::take(&mut self.auto_pending) {
                                         match self.resolve_profile(
                                             IDENTITY_READER.and_then(|read| read(&t)),
@@ -808,6 +1095,7 @@ impl App {
                                     live::Input::Window(Box::new(t))
                                 }
                                 Err(error) => {
+                                    eprintln!("FROST_LIFECYCLE event=bind_refused");
                                     self.auto_pending = false;
                                     self.countdown = None;
                                     self.pending_launch = None;
@@ -824,12 +1112,29 @@ impl App {
                             .clone()
                             .map(live::Input::Player)
                             .unwrap_or(input);
+                        // Only the diagnostic harness retains its legacy env
+                        // pin. The GUI snapshots the precise Vulkan identity;
+                        // the worker must revalidate it before opening.
+                        let stage = (!legacy_gpu_harness)
+                            .then(|| gpu_stage(self.gpu.choice, launch.interpolate(), !demo, plan))
+                            .flatten();
+                        let gpu_pin = match stage {
+                            None => None,
+                            Some(stage) => match self.gpu.launch_pin_for(stage) {
+                                Ok(pin) => pin,
+                                Err(reason) => {
+                                    self.error = Some(reason.into());
+                                    self.restore_profile();
+                                    return;
+                                }
+                            },
+                        };
                         let result = match launch {
                             Launch::Legacy { interpolate } => {
-                                Ok(Live::start(input, interpolate, self.verify, plan))
+                                Ok(Live::start_on(input, interpolate, self.verify, plan, gpu_pin))
                             }
                             Launch::Paced(options) => {
-                                Live::start_with(input, options, self.verify, plan)
+                                Live::start_with_on(input, options, self.verify, plan, gpu_pin)
                             }
                         };
                         match result {
@@ -853,6 +1158,7 @@ impl App {
                     }
                     if live.finished() {
                         self.error = live.finish().err();
+                        eprintln!("FROST_LIFECYCLE event=ended error={}", self.error.is_some());
                         self.stats = live.stats();
                         self.live = None;
                         self.active_launch = None;
@@ -873,8 +1179,30 @@ impl App {
         if publish {
             self.publish_hud();
         }
+        self.refresh_hud_preview();
     }
 
+    // Never rasterize inside view/snapshot. A handle remains stable between
+    // actual config, hardware-capability or output-geometry changes.
+    fn refresh_hud_preview(&mut self) {
+        if self.tab != ui::Tab::Stats {
+            return;
+        }
+        let p = &self.profiles[self.selected];
+        let viewport = self.live.as_ref()
+            .and_then(|_| self.stats.output)
+            .map(|r| (u32::from(r.width), u32::from(r.height)))
+            .unwrap_or((1920, 1080));
+        let key = (p.hud_config, self.meter.availability(), viewport);
+        if self.hud_preview_key == Some(key) {
+            return;
+        }
+        self.hud_preview_key = Some(key);
+        self.hud_preview = if p.hud {
+            hud::preview(key.0, key.1, key.2).and_then(|preview|
+                hud_preview_handle(preview, viewport))
+        } else { None };
+    }
     fn ui_snapshot(&self) -> ui::Snapshot {
         let p = &self.profiles[self.selected];
         let mut capture_detail = None;
@@ -921,10 +1249,9 @@ impl App {
             _ => ui::Filter::Off,
         };
         let live = self.live.as_ref();
-        let diagnostics = self
-            .diagnostics_open
+        let diagnostics = (self.tab == ui::Tab::Stats && self.diagnostics_open)
             .then(|| diagnostics_ui::details(self.stats, live.is_some(), capture_suspended));
-        let comparison = self.diagnostics_open.then(|| {
+        let comparison = (self.tab == ui::Tab::Stats && self.diagnostics_open).then(|| {
             diagnostics_ui::comparison(
                 self.baseline,
                 self.stats,
@@ -943,6 +1270,7 @@ impl App {
             baseline_saved: self.baseline.is_some(),
             can_save_baseline: self.current_baseline().is_some(),
             hud_details: self.hud_details,
+            hud_preview_detail: self.hud_preview_detail,
             reduced_motion: self.reduced_motion,
             transition_progress: self.transition_progress,
             shortcut: self.shortcut.clone(),
@@ -970,8 +1298,40 @@ impl App {
             pace_limit: p.pace_limit,
             adaptive_target: p.adaptive_target,
             generation_policy: p.generation_policy,
-            active_mode: self.active_launch.map(Launch::label),
+            target_window: self.target_window.clone(),
+            gpu: self.gpu.clone(),
+            gpu_storage: self.store.gpu_status(),
+            gpu_active: match live {
+                None => "Generación · sin sesión".into(),
+                Some(_) if self.stats.native_passthrough => "Generación · no aplicada".into(),
+                Some(_) if self.stats.generation_fallback.is_some() => "Generación · solo originales".into(),
+                Some(live) if !live.interpolate => "Generación · desactivada".into(),
+                Some(_) => match self.stats.fg_device {
+                    Some(key) => format!("GPU de generación abierta · {}", self.gpu.device_label(key)),
+                    None => "Generación · GPU aún no confirmada".into(),
+                },
+            },
+            gpu_scaling: match live {
+                None => "Escalado · sin sesión".into(),
+                Some(_) if capture_suspended => "Escalado · en pausa".into(),
+                Some(_) if self.stats.output.is_none() => "Escalado · esperando salida".into(),
+                Some(_) => match (self.stats.effective_filter, self.stats.scaling_device) {
+                    (_, Some(key)) => format!("Escalado Vulkan copiado · {}", self.gpu.device_label(key)),
+                    (Some(crate::scale::Filter::Native), None) => "Escalado · no necesario".into(),
+                    (Some(_), None) => self.stats.scaling_fallback
+                        .map_or_else(|| "Escalado · CPU".into(), |reason| format!("Escalado · CPU ({reason})")),
+                    (None, None) => "Escalado · backend aún no confirmado".into(),
+                },
+            },
+            active_mode: if live.is_some() && self.stats.native_passthrough {
+                Some("Sin captura · sin FG · HUD no visible".into())
+            } else if live.is_some() && self.stats.generation_fallback.is_some() {
+                Some("Solo originales (sin FG)".into())
+            } else {
+                self.active_launch.map(Launch::label)
+            },
             capture_detail,
+            native_passthrough: live.is_some() && self.stats.native_passthrough,
             input: if p.source == SOURCE[1] {
                 if p.resolution == Resolution::HD {
                     ui::Input::Hd
@@ -1031,17 +1391,33 @@ impl App {
                 .as_ref()
                 .and(self.stats.effective_filter)
                 .map(|filter| filter.to_string()),
-            start_error: p.start_error(),
+            start_error: p.start_error().or_else(|| {
+                if self.legacy_gpu_harness() || self.auto_requested() {
+                    None
+                } else {
+                    gpu_stage(
+                        self.gpu.choice,
+                        p.generation() != Selection::Off,
+                        p.source == SOURCE[0],
+                        p.plan(),
+                    ).and_then(|stage| self.gpu.launch_pin_for(stage).err())
+                }
+            }),
             scaling_error: p.scaling_error(),
             hud: p.hud,
             hud_config: p.hud_config,
+            hud_availability: self.meter.availability(),
+            hud_preview: self.hud_preview.clone(),
+            hud_preview_viewport: self.hud_preview_key.map(|key| key.2),
             metrics: METRICS
                 .iter()
                 .enumerate()
                 .map(|(i, label)| ui::Metric {
                     label: (*label).into(),
                     enabled: p.metrics[i],
-                    value: Some(if capture_suspended && matches!(i, 0..=5 | 11) {
+                    value: Some(if live.is_some() && self.stats.native_passthrough && matches!(i, 0..=5 | 11) {
+                        if i == 1 { "0".into() } else { "N/D".into() }
+                    } else if capture_suspended && matches!(i, 0..=5 | 11) {
                         "En pausa".into()
                     } else {
                         self.meter.value(
@@ -1061,6 +1437,9 @@ impl App {
         use ui::Event as E;
         Some(match event {
             E::Primary | E::Escape => {
+                if event == E::Escape && self.target_editable() && self.target_window.open {
+                    return Some(Message::WindowToggle);
+                }
                 if self.removing && event == E::Escape {
                     return Some(Message::Confirm(false));
                 }
@@ -1076,11 +1455,18 @@ impl App {
             E::FocusText(v) => Message::FocusText(v),
             E::Diagnostics(v) => Message::Diagnostics(v),
             E::HudDetails(v) => Message::HudDetails(v),
+            E::HudPreviewDetail(v) => Message::HudPreviewDetail(v),
             E::SaveBaseline => Message::SaveBaseline,
             E::ClearBaseline => Message::ClearBaseline,
             E::ReduceMotion(v) => Message::ReduceMotion(v),
             E::Authorize(v) => Message::Authorize(v),
             E::Preferred(v) => Message::Preferred(v),
+            E::WindowToggle => Message::WindowToggle,
+            E::WindowRefresh => Message::WindowRefresh,
+            E::WindowAutomatic => Message::WindowAutomatic,
+            E::WindowSelected(key) => Message::WindowSelected(key),
+            E::GpuRefresh => Message::GpuRefresh,
+            E::GpuSelected(choice) => Message::GpuSelected(choice),
             E::Rule(v) => Message::Rule(v),
             E::Automatic(v) => Message::Automatic(v),
             E::NextProfile => Message::Select((self.selected + 1) % self.profiles.len()),
@@ -1132,6 +1518,7 @@ impl App {
             E::HudScale(v) => Message::HudScale(v),
             E::HudOpacity(v) => Message::HudOpacity(v),
             E::HudMetric(id, v) => Message::HudMetric(id, v),
+            E::HudGraphs(v) => Message::HudGraphs(v),
             E::Metric(i, v) => Message::Metric(i, v),
         })
     }
@@ -1140,13 +1527,171 @@ impl App {
         ui::view(self.ui_snapshot()).map(Message::Panel)
     }
 }
+// A small mock viewport, no game pixels, proportional placement and scale.
+fn hud_preview_handle(preview: hud::Preview, viewport: (u32,u32))
+    -> Option<(iced::widget::image::Handle, iced::widget::image::Handle)>
+{
+    let (vw, vh) = viewport;
+    let r = preview.rect;
+    if vw == 0 || vh == 0 || r.width == 0 || r.height == 0
+        || r.x.checked_add(r.width)? > vw || r.y.checked_add(r.height)? > vh
+        || preview.rgba.len() != (r.width as usize).checked_mul(r.height as usize)?.checked_mul(4)? {
+        return None;
+    }
+    let factor = (480.0 / f64::from(vw)).min(270.0 / f64::from(vh));
+    let w = (f64::from(vw)*factor).round().max(1.0) as u32;
+    let h = (f64::from(vh)*factor).round().max(1.0) as u32;
+    let mut image = Vec::with_capacity((w*h*4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let ox = (u64::from(x)*u64::from(vw)/u64::from(w)) as u32;
+            let oy = (u64::from(y)*u64::from(vh)/u64::from(h)) as u32;
+            let bg = if (x/24 + y/24) % 2 == 0 { 44u16 } else { 51u16 };
+            if ox >= r.x && oy >= r.y && ox < r.x+r.width && oy < r.y+r.height {
+                let i = (((oy-r.y)*r.width + ox-r.x)*4) as usize;
+                let pixel = &preview.rgba[i..i+4];
+                let alpha = u16::from(pixel[3]);
+                for c in &pixel[..3] {
+                    image.push(((u16::from(*c)*alpha+bg*(255-alpha)+127)/255) as u8);
+                }
+            } else { image.extend_from_slice(&[bg as u8;3]); }
+            image.push(255);
+        }
+    }
+    // The close-up is the original panel raster, not a second render.
+    let overview = iced::widget::image::Handle::from_rgba(w,h,image);
+    let detail = iced::widget::image::Handle::from_rgba(r.width,r.height,preview.rgba);
+    Some((overview, detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_cache_only_changes_on_preview_key() {
+        let mut app = App::new();
+        app.update(Message::Tab(ui::Tab::Stats));
+        app.update(Message::HudPreset(hud_layout::Preset::Custom));
+        assert!(app.hud_preview.is_some());
+        let key = app.hud_preview_key;
+        let handle = app.hud_preview.clone();
+        app.refresh_hud_preview();
+        assert_eq!(app.hud_preview_key, key);
+        assert!(app.hud_preview == handle, "cache must reuse both Iced image handles");
+        assert!(app.hud_preview_detail, "the readable detail is visible by default");
+        app.update(Message::HudPreviewDetail(false));
+        assert!(!app.hud_preview_detail);
+        assert!(app.hud_preview == handle, "collapsing detail must not rerender");
+        app.update(Message::HudPreviewDetail(true));
+        assert!(app.hud_preview_detail);
+        assert!(app.hud_preview == handle, "reopening detail must not rerender");
+        app.update(Message::HudMetric(hud_layout::MetricId::Ram, true));
+        assert_ne!(app.hud_preview_key, key);
+        let changed = app.hud_preview_key;
+        app.update(Message::Tab(ui::Tab::Home));
+        assert_eq!(app.hud_preview_key, changed);
+        app.update(Message::HudPreset(hud_layout::Preset::Fps));
+        assert_eq!(app.hud_preview_key, changed);
+        app.update(Message::Tab(ui::Tab::Stats));
+        assert_ne!(app.hud_preview_key, changed);
+    }
+    fn app_with_fixture_adapter() -> App {
+        let mut app = App::new();
+        app.gpu.inventory = gpu_choice::Inventory::ready(
+            vec![gpu_choice::AdapterEntry::new(
+                frost_vulkan_demo::adapters::DeviceKey {
+                    device_uuid: [1; 16],
+                    driver_uuid: [2; 16],
+                },
+                "GPU de prueba".into(),
+                "controlador de prueba".into(),
+            )],
+            Vec::new(),
+        );
+        app
+    }
+
+    #[test]
+    fn window_picker_controller_locked_during_session() {
+        let mut app = App::new();
+        app.update(Message::WindowToggle);
+        assert!(app.target_window.open && app.target_window.refreshing());
+        assert_eq!(
+            app.panel_message(ui::Event::Escape).map(|event| matches!(event, Message::WindowToggle)),
+            Some(true),
+        );
+        app.update(Message::WindowToggle);
+        assert!(!app.target_window.open);
+        // No real X11 or GPU work: set only the session state.
+        app.countdown = Some((Instant::now(), false, false, Plan::native(Resolution::SD)));
+        app.update(Message::WindowToggle);
+        assert!(!app.target_window.open);
+        app.update(Message::Cancel);
+        assert!(app.countdown.is_none());
+        app.update(Message::WindowToggle);
+        assert!(app.target_window.open);
+        app.update(Message::Source(SOURCE[1]));
+        assert!(!app.target_window.open);
+        app.update(Message::WindowToggle);
+        assert!(!app.target_window.open);
+    }
+
+    #[test]
+    fn gpu_stage_requires_explicit_pin_for_spatial_only_pilot() {
+        use crate::scale::{Filter, ProcessingSize};
+        let key = frost_vulkan_demo::adapters::DeviceKey {
+            device_uuid: [1; 16],
+            driver_uuid: [2; 16],
+        };
+        let pin = Some(gpu_choice::Choice::Pinned(key));
+        let auto = Some(gpu_choice::Choice::Automatic);
+        let bilinear = Plan::window_processing(ProcessingSize::Percent(50), Filter::Bilinear);
+        let unsupported = Plan::window_processing(ProcessingSize::Percent(50), Filter::Lanczos3);
+        assert_eq!(gpu_stage(pin, true, true, bilinear), Some(gpu_choice::Stage::Optical));
+        assert_eq!(gpu_stage(auto, false, true, bilinear), None);
+        assert_eq!(gpu_stage(pin, false, false, bilinear), None);
+        assert_eq!(gpu_stage(pin, false, true, unsupported), None);
+        assert_eq!(
+            gpu_stage(pin, false, true, bilinear),
+            cfg!(feature = "gpu-scaling-experimental").then_some(gpu_choice::Stage::Spatial),
+        );
+    }
+
+    #[test]
+    fn unavailable_gpu_refuses_fg_but_not_cpu_scaling() {
+        let mut app = App::new();
+        app.gpu.inventory = gpu_choice::Inventory::ready(Vec::new(), Vec::new());
+        assert!(app.ui_snapshot().start_error.is_some());
+        app.update(Message::Start);
+        assert!(app.countdown.is_none());
+        app.update(Message::Generation(OFF));
+        assert!(app.ui_snapshot().start_error.is_none());
+        app.update(Message::Start);
+        assert!(app.countdown.is_some());
+        app.update(Message::Cancel);
+    }
+
+    #[test]
+    fn gpu_choice_locked_until_countdown_cancelled() {
+        let mut app = app_with_fixture_adapter();
+        let key = app.gpu.inventory.entries()[0].key;
+        let choice = gpu_choice::Choice::Pinned(key);
+        app.update(Message::Start);
+        assert!(app.countdown.is_some());
+        app.update(Message::GpuSelected(choice));
+        assert_eq!(app.gpu.choice, Some(gpu_choice::Choice::Automatic));
+        app.update(Message::GpuRefresh);
+        assert!(!app.gpu.refreshing());
+        app.update(Message::Cancel);
+        app.update(Message::GpuSelected(choice));
+        assert_eq!(app.gpu.choice, Some(choice));
+        app.update(Message::GpuRefresh);
+        assert!(app.gpu.refreshing());
+    }
 
     #[test]
     fn stop_does_not_block_ui_or_allow_overlapping_sessions() {
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Select(1)); // Next Start may arm Demo, never capture here.
         let (live, release) = Live::blocked_worker_for_test();
         a.live = Some(live);
@@ -1180,7 +1725,7 @@ mod tests {
 
     #[test]
     fn hotkey_routes_once_without_opening_a_portal_or_capturing() {
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Select(1)); // Demo snapshots its own source.
         a.update(Message::Authorize(true));
         assert!(a.shortcut.requested);
@@ -1206,7 +1751,7 @@ mod tests {
     #[test]
     fn panel_automatic_selection_requires_valid_focus() {
         use profile_match::Rule;
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Add);
         a.update(Message::Program("game".into()));
         a.update(Message::Rule(Rule::Executable));
@@ -1236,7 +1781,7 @@ mod tests {
     }
     #[test]
     fn panel_ambiguous_profiles_use_global() {
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         for _ in 0..2 {
             a.update(Message::Add);
             a.update(Message::Program("Game".into()));
@@ -1251,7 +1796,7 @@ mod tests {
     #[test]
     fn panel_routes_preferences_and_hud() {
         use ui::Event as E;
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         for event in [
             E::Add,
             E::Name("Prueba".into()),
@@ -1283,7 +1828,7 @@ mod tests {
     #[test]
     fn panel_keeps_start_target_and_cancels_deadline() {
         use ui::Event as E;
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Panel(E::Primary));
         assert!(a.focus.is_some());
         a.update(Message::Panel(E::Select(1)));
@@ -1304,7 +1849,7 @@ mod tests {
     }
     #[test]
     fn profiles_are_independent() {
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Add);
         a.update(Message::Name("Test".into()));
         a.update(Message::Program("game".into()));
@@ -1325,7 +1870,7 @@ mod tests {
     #[test]
     fn advanced_generation_snapshots_real_launch_and_rejects_demo() {
         use crate::live::GenerationMode;
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         for (ui_mode, expected) in [
             (ui::Generation::X3, GenerationMode::X3),
             (ui::Generation::X4, GenerationMode::X4),
@@ -1378,7 +1923,7 @@ mod tests {
     #[test]
     fn cpu_scalers_route_without_silent_substitution() {
         use crate::scale::Filter as EngineFilter;
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Panel(ui::Event::Output(ui::Output::Demo)));
         a.update(Message::Panel(ui::Event::Filter(ui::Filter::Lanczos3)));
         assert_eq!(
@@ -1414,7 +1959,7 @@ mod tests {
 
     #[test]
     fn scale_constraints() {
-        let mut a = App::new();
+        let mut a = app_with_fixture_adapter();
         a.update(Message::Mode(MODE[1]));
         assert!(!a.profiles[0].custom());
         a.update(Message::Scale(SCALE[3]));
@@ -1426,7 +1971,7 @@ mod tests {
     }
     #[test]
     fn cancel_ignores_late_tick() {
-        let mut app = App::new();
+        let mut app = app_with_fixture_adapter();
         app.update(Message::Start);
         assert!(app.focus.is_some());
         assert!(app.countdown.is_some());
@@ -1437,7 +1982,7 @@ mod tests {
 
     #[test]
     fn start_snapshots_source_and_waits() {
-        let mut app = App::new();
+        let mut app = app_with_fixture_adapter();
         app.update(Message::Source(SOURCE[1]));
         app.update(Message::Start);
         let (start, demo, fg, plan) = app.countdown.unwrap();
@@ -1456,7 +2001,7 @@ mod tests {
     }
     #[test]
     fn hud_switches_and_selection() {
-        let mut app = App::new();
+        let mut app = app_with_fixture_adapter();
         assert!(app.panel(Resolution::SD, true).is_none());
         app.update(Message::Hud(true));
         assert!(app.panel(Resolution::SD, true).is_some());
@@ -1474,7 +2019,7 @@ mod tests {
     #[ignore = "requiere un servidor X11 virtual aislado"]
     fn virtual_hud() {
         assert_eq!(std::env::var("FROST_VIRTUAL_TEST").as_deref(), Ok("1"));
-        let mut app = App::new();
+        let mut app = app_with_fixture_adapter();
         app.update(Message::Select(1));
         app.update(Message::Generation(OFF));
         assert_eq!(app.profiles[1].source, SOURCE[1]);
@@ -1545,7 +2090,7 @@ mod tests {
     }
     #[test]
     fn scaling_is_snapshotted_at_start() {
-        let mut app = App::new();
+        let mut app = app_with_fixture_adapter();
         app.update(Message::Scale(SCALE[3]));
         assert_eq!(
             app.profiles[0].plan(),
